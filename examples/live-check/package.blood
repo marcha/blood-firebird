@@ -1,0 +1,10 @@
+/// Checks the driver against a real server, without changing the database.
+Package {
+    name: "live_check"
+    entry: "live_check.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+        Dep { name: "firebird", source: .Path { path: "../.." }, caps: [.Clock, .Net] }
+    ]
+}

@@ -1,0 +1,64 @@
+/// Runs one read-only query and prints its rows:
+///
+///     FIREBIRD_HOST=localhost FIREBIRD_DATABASE=employee FIREBIRD_PASSWORD=... \
+///         blood run query.main -- "SELECT * FROM COUNTRY"
+namespace query
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.os.env(name) ?? fallback.clone()
+}
+
+fn show(v: firebird.Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(n) => "$n",
+        .Decimal(d) => d.to_str(),
+        .Double(x) => "$x",
+        .Text(s) => s.clone(),
+        .Bytes(b) => "<${b.len()} bytes>",
+        .Date(d) => std.time.format_date(d),
+        .Time(t) => std.time.format_time(t),
+        .Timestamp(t) => "${std.time.format_date(t.date)} ${std.time.format_time(t.time)}",
+        .Blob(_) => "<blob>",
+    }
+}
+
+fn print_line(cells: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(cells, "\t")}\n"))?
+}
+
+fn run(sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error, std.sys.IoError } {
+    let conn = firebird.connect(firebird.Config {
+        host: env_or("FIREBIRD_HOST", "localhost"),
+        database: env_or("FIREBIRD_DATABASE", ""),
+        user: env_or("FIREBIRD_USER", "SYSDBA"),
+        password: env_or("FIREBIRD_PASSWORD", ""),
+        tx: firebird.TxOptions { read_only: true },
+    })?
+    defer conn.close()
+    let res = conn.query(sql, [])?
+    print_line([col.name.clone() for col in res.columns])?
+    for row in res.rows { print_line([show(v) for v in row.values])? }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: query SQL")
+        return 2
+    }
+    try {
+        run(args[0])?
+        0
+    } catch {
+        firebird.Error.Server(e) => {
+            std.sys.Stdio.eprintln("query: ${e.message}")
+            1
+        },
+        std.sys.IoError { .. } => 1,
+        e => {
+            std.sys.Stdio.eprintln("query: $e")
+            1
+        },
+    }
+}

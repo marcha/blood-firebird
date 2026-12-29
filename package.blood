@@ -1,0 +1,11 @@
+/// Firebird 2.5 wire-protocol client (`namespace firebird`), written in pure Blood.
+///
+/// Host I/O goes through `std.sys.{Net, Dns, Poll, Clock}` only.
+Package {
+    name: "firebird"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+    ]
+}

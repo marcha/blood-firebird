@@ -1,0 +1,204 @@
+/// XDR encoding of requests and decoding of answers.
+///
+/// Firebird packets carry no total length: every field has to be read exactly, or the rest of the
+/// stream becomes meaningless. Any `Error.Io` or `Error.Protocol` therefore marks the connection
+/// as closed.
+namespace firebird
+
+/// Largest variable-length field accepted from the server.
+priv const MAX_FIELD: u32 = 67108864
+
+/// Byte stream with its receive buffer and the request being built.
+priv linear struct Wire {
+    priv transport: Transport,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv tx: Vec<u8>,
+    /// Longest wait for one answer in milliseconds; `0` = none.
+    priv timeout_ms: u64,
+    /// Overall deadline, used while logging in.
+    priv deadline: u64,
+    priv broken: bool,
+}
+
+priv fn wire_new(move transport: Transport, timeout_ms: u64, deadline: u64) -> Wire {
+    Wire { transport: move transport, rx: std.bytes.Bytes.new(), rx_pos: 0, tx: [], timeout_ms, deadline, broken: false }
+}
+
+priv fn wire_close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { transport, .. } = move w
+    transport_close(move transport)
+}
+
+priv fn wire_deadline(w: Wire) -> u64 needs { std.sys.Clock } {
+    std.num.min<u64>(w.deadline, deadline_after(w.timeout_ms))
+}
+
+/// Marks the stream unusable and returns the error to raise.
+priv fn protocol_error(mut w: Wire, move text: str) -> Error {
+    w.broken = true
+    Error.Protocol(text)
+}
+
+// --- Requests ---------------------------------------------------------------------------------
+
+priv fn put_i32(mut out: Vec<u8>, v: i32) { out.push_u32_be(v.to_u32()) }
+
+/// Length, data, and zero padding to a multiple of four bytes.
+priv fn put_opaque(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+    put_padding(mut out, data.len())
+}
+
+priv fn put_padding(mut out: Vec<u8>, len: u64) {
+    for _ in 0u64..padding(len) { out.push(0) }
+}
+
+priv fn put_str(mut out: Vec<u8>, s: str) { put_opaque(mut out, std.bytes.of_str(s)) }
+
+@inline
+priv fn padding(len: u64) -> u64 { (4 - len % 4) % 4 }
+
+/// Starts a new request with its operation code.
+priv fn begin(mut w: Wire, op: i32) {
+    w.tx.clear()
+    put_i32(mut w.tx, op)
+}
+
+/// Sends the request built in `w.tx`.
+priv fn flush(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if w.broken { fail Error.Closed }
+    let deadline: u64 = wire_deadline(w)
+    try { transport_write(mut w.transport, w.tx, deadline)? } catch {
+        err => {
+            w.broken = true
+            fail err
+        }
+    }
+}
+
+// --- Answers ----------------------------------------------------------------------------------
+
+/// Makes sure `n` unread bytes are buffered.
+priv fn need(mut w: Wire, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if w.rx.len() - w.rx_pos >= n { return }
+    if w.broken { fail Error.Closed }
+    w.rx.consume(w.rx_pos)
+    w.rx_pos = 0
+    let deadline: u64 = wire_deadline(w)
+    while w.rx.len() < n {
+        try { transport_read(mut w.transport, mut w.rx, deadline)? } catch {
+            err => {
+                w.broken = true
+                fail err
+            }
+        }
+    }
+}
+
+priv fn take_i32(mut w: Wire) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    need(mut w, 4)?
+    let v: i32 = std.bytes.load_i32_be(w.rx.view_of(), w.rx_pos)
+    w.rx_pos += 4
+    v
+}
+
+priv fn take_i64(mut w: Wire) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    need(mut w, 8)?
+    let v: i64 = std.bytes.load_i64_be(w.rx.view_of(), w.rx_pos)
+    w.rx_pos += 8
+    v
+}
+
+/// Reads `len` bytes and their padding.
+priv fn take_padded(mut w: Wire, len: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let total: u64 = len + padding(len)
+    need(mut w, total)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(w.rx.view_range(w.rx_pos, w.rx_pos + len))
+    w.rx_pos += total
+    out
+}
+
+/// Reads a length-prefixed field of at most `max` bytes.
+priv fn take_opaque(mut w: Wire, max: u32) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let len: u32 = take_i32(mut w)?.to_u32()
+    if len > max { fail protocol_error(mut w, "field of ${len} bytes exceeds the limit of ${max}") }
+    take_padded(mut w, len.to_u64())?
+}
+
+/// Reads the next operation code, skipping keep-alive packets.
+priv fn take_op(mut w: Wire) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let op: i32 = take_i32(mut w)?
+    while op == OP_DUMMY { op = take_i32(mut w)? }
+    op
+}
+
+/// Generic answer: an object handle, an object id, and data.
+priv struct Response {
+    priv handle: i32,
+    priv id: i64,
+    priv data: Vec<u8>,
+}
+
+/// Reads one `op_response` and raises the server error it may carry.
+priv fn take_response(mut w: Wire) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let op: i32 = take_op(mut w)?
+    take_response_body(mut w, op)?
+}
+
+/// As `take_response`, for a caller that has already read the operation code.
+priv fn take_response_body(mut w: Wire, op: i32) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if op != OP_RESPONSE { fail protocol_error(mut w, "expected a response, got operation ${op}") }
+    let handle: i32 = take_i32(mut w)?
+    let id: i64 = take_i64(mut w)?
+    let data: Vec<u8> = take_opaque(mut w, MAX_FIELD)?
+    if take_status(mut w)? is .Some(err) { fail Error.Server(err) }
+    Response { handle, id, data }
+}
+
+/// Reads a status vector; `.None` means success, possibly with warnings.
+priv fn take_status(mut w: Wire) -> Option<ServerError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let items: Vec<ErrorItem> = []
+    let sql_code: i32 = 0
+    let sql_state: str = ""
+    let warning: bool = false
+    while true {
+        let kind: i32 = take_i32(mut w)?
+        match kind {
+            ARG_END => break,
+            ARG_GDS => {
+                let code: i32 = take_i32(mut w)?
+                // A leading zero code announces success; warnings may follow it.
+                if code != 0 {
+                    warning = false
+                    items.push(ErrorItem { code })
+                }
+            },
+            ARG_WARNING => {
+                let _ = take_i32(mut w)?
+                warning = true
+            },
+            ARG_NUMBER => {
+                let n: i32 = take_i32(mut w)?
+                if !warning && items.len() > 0 {
+                    let last: u64 = items.len() - 1
+                    if items[last].code == GDS_SQLERR { sql_code = n }
+                    items[last].args.push("${n}")
+                }
+            },
+            ARG_STRING | ARG_CSTRING | ARG_INTERPRETED => {
+                let text: str = std.text.from_utf8_lossy(take_opaque(mut w, MAX_FIELD)?)
+                if !warning && items.len() > 0 { items[items.len() - 1].args.push(text) }
+            },
+            ARG_SQL_STATE => {
+                sql_state = std.text.from_utf8_lossy(take_opaque(mut w, MAX_FIELD)?)
+            },
+            _ => fail protocol_error(mut w, "unknown status argument ${kind}"),
+        }
+    }
+    if items.len() == 0 { return .None }
+    let message: str = describe_items(items)
+    .Some(ServerError { items: move items, sql_code, sql_state, message })
+}

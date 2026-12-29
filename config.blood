@@ -1,0 +1,102 @@
+/// Connection settings and transaction options.
+namespace firebird
+
+/// Where and how to connect.
+@derive(Eq)
+pub struct Config {
+    /// Host name, IPv4 or IPv6 address of the server.
+    pub host: str = "localhost",
+    pub port: u16 = 3050,
+    /// Database path or alias, as the server knows it.
+    pub database: str = "",
+    pub user: str = "SYSDBA",
+    /// Sent to the server unencrypted: Firebird 2.5 has no encrypted login or traffic.
+    pub password: str = "",
+    /// SQL role, or empty for none.
+    pub role: str = "",
+    /// Program name shown in `MON$ATTACHMENTS.MON$REMOTE_PROCESS`.
+    pub process_name: str = "blood-firebird",
+    /// Limit for dialing and logging in, in milliseconds; `0` waits forever.
+    pub connect_timeout_ms: u64 = 15000,
+    /// Longest wait for a single answer, in milliseconds; `0` waits forever. When it passes, the
+    /// connection is closed, because the server may still be working on the request.
+    pub io_timeout_ms: u64 = 0,
+    /// Options for `Conn.tx` and for statements run outside of it.
+    pub tx: TxOptions = TxOptions {},
+    /// When true, query results contain BLOB contents as `Value.Text` or `Value.Bytes`. When
+    /// false they contain `Value.Blob`, to be read with `Conn.read_blob` in the same transaction.
+    pub load_blobs: bool = true,
+}
+
+/// What a transaction sees of the work of other transactions.
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    /// Sees changes as soon as other transactions commit them.
+    ReadCommitted,
+    /// As `ReadCommitted`, but a record with an uncommitted change counts as locked.
+    ReadCommittedNoVersion,
+    /// Sees the database as it was when the transaction started.
+    Snapshot,
+    /// As `Snapshot`, and locks the used tables against writers.
+    TableStability,
+}
+
+/// What a transaction does when it meets a lock of another transaction.
+@derive(Copy, Eq, Show)
+pub enum LockWait {
+    /// Waits until the lock is released.
+    Wait,
+    /// Fails at once.
+    NoWait,
+    /// Waits for up to this many seconds.
+    Seconds(u32),
+}
+
+/// Transaction options.
+@derive(Copy, Eq, Show)
+pub struct TxOptions {
+    pub isolation: Isolation = .ReadCommitted,
+    pub read_only: bool = false,
+    pub lock_wait: LockWait = .Wait,
+}
+
+priv fn check_config(cfg: Config) fails { Error } {
+    if cfg.host == "" { fail Error.Config("host is empty") }
+    if cfg.port == 0 { fail Error.Config("port is 0") }
+    if cfg.database == "" { fail Error.Config("database is empty") }
+    if cfg.user == "" { fail Error.Config("user is empty") }
+    // One length byte per item in the parameter block.
+    if cfg.user.len() > 255 { fail Error.Config("user is longer than 255 bytes") }
+    if cfg.password.len() > 255 { fail Error.Config("password is longer than 255 bytes") }
+    if cfg.role.len() > 255 { fail Error.Config("role is longer than 255 bytes") }
+    if cfg.process_name.len() > 255 { fail Error.Config("process_name is longer than 255 bytes") }
+}
+
+/// Transaction parameter block for `opts`.
+priv fn build_tpb(opts: TxOptions) -> Vec<u8> {
+    let out: Vec<u8> = [TPB_VERSION3]
+    out.push(if opts.read_only { TPB_READ } else { TPB_WRITE })
+    match opts.lock_wait {
+        .Wait => out.push(TPB_WAIT),
+        .NoWait => out.push(TPB_NOWAIT),
+        .Seconds(n) => {
+            out.push(TPB_WAIT)
+            out.push(TPB_LOCK_TIMEOUT)
+            out.push(4)
+            out.push_u32_le(n)
+        },
+    }
+    match opts.isolation {
+        .ReadCommitted => {
+            out.push(TPB_READ_COMMITTED)
+            out.push(TPB_REC_VERSION)
+        },
+        .ReadCommittedNoVersion => {
+            out.push(TPB_READ_COMMITTED)
+            out.push(TPB_NO_REC_VERSION)
+        },
+        .Snapshot => out.push(TPB_CONCURRENCY),
+        .TableStability => out.push(TPB_CONSISTENCY),
+    }
+    out
+}

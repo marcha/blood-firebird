@@ -1,0 +1,428 @@
+/// Column descriptions, values, rows, and their wire representation.
+namespace firebird
+
+/// Type of a column or parameter as described by the server.
+@derive(Copy, Eq, Show)
+pub enum SqlType {
+    Char,
+    Varchar,
+    SmallInt,
+    Integer,
+    BigInt,
+    Float,
+    Double,
+    Date,
+    Time,
+    Timestamp,
+    Blob,
+    /// `? IS NULL` parameter.
+    Null,
+}
+
+/// Description of one result column or statement parameter.
+@derive(Eq, Show)
+pub struct Column {
+    /// Alias, or the column name when there is none.
+    pub name: str = "",
+    /// Column name in its table; empty for expressions.
+    pub field: str = "",
+    /// Table name; empty for expressions.
+    pub relation: str = "",
+    pub sql_type: SqlType = .Null,
+    /// Character set number for text, `0` binary or `1` text for BLOB, `1` `NUMERIC` or
+    /// `2` `DECIMAL` for exact numbers.
+    pub sub_type: i32 = 0,
+    /// Zero or negative power of ten applied to exact numbers: `-2` for `NUMERIC(15, 2)`.
+    pub scale: i32 = 0,
+    /// Size in bytes, up to four per character for text.
+    pub length: i32 = 0,
+    pub nullable: bool = false,
+}
+
+/// Address of a BLOB, valid inside the transaction that produced it.
+@derive(Copy, Eq, Show)
+pub struct BlobId {
+    pub raw: i64,
+}
+
+/// One value read from or sent to the server.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Int(i64),
+    /// `NUMERIC` and `DECIMAL` with a scale.
+    Decimal(decimal.Decimal),
+    Double(f64),
+    Text(str),
+    /// Binary data, and text that is not valid UTF-8 (possible in columns with charset `NONE`).
+    Bytes(Vec<u8>),
+    Date(std.time.Date),
+    Time(std.time.TimeOfDay),
+    Timestamp(std.time.DateTime),
+    Blob(BlobId),
+}
+
+/// Short name of the kind of value, for error messages.
+priv fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(_) => "Int",
+        .Decimal(_) => "Decimal",
+        .Double(_) => "Double",
+        .Text(_) => "Text",
+        .Bytes(_) => "Bytes",
+        .Date(_) => "Date",
+        .Time(_) => "Time",
+        .Timestamp(_) => "Timestamp",
+        .Blob(_) => "Blob",
+    }
+}
+
+/// One result row.
+@derive(Eq, Show)
+pub struct Row {
+    pub values: Vec<Value>,
+}
+
+priv fn wrong_kind(i: u64, v: Value, want: str) -> Error {
+    Error.Codec("column ${i} is ${v.kind()}, not ${want}")
+}
+
+priv fn Row.at(r: Row, i: u64) -> view Value from { r } fails { Error } {
+    if i >= r.values.len() { fail Error.Codec("row has ${r.values.len()} columns, asked for index ${i}") }
+    r.values[i]
+}
+
+/// Number of columns.
+pub fn Row.len(r: Row) -> u64 { r.values.len() }
+
+/// True when column `i` is NULL.
+pub fn Row.is_null(r: Row, i: u64) -> bool fails { Error } { r.at(i)? is .Null }
+
+/// Integer in column `i`; `.None` for NULL.
+pub fn Row.int(r: Row, i: u64) -> Option<i64> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Int(n) => .Some(n),
+        other => fail wrong_kind(i, other, "Int"),
+    }
+}
+
+/// Exact number in column `i`; `.None` for NULL. Accepts integers too.
+pub fn Row.decimal(r: Row, i: u64) -> Option<decimal.Decimal> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Decimal(d) => .Some(d),
+        .Int(n) => .Some(decimal.Decimal.from_i64(n)),
+        other => fail wrong_kind(i, other, "Decimal"),
+    }
+}
+
+/// Floating-point number in column `i`; `.None` for NULL.
+pub fn Row.double(r: Row, i: u64) -> Option<f64> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Double(d) => .Some(d),
+        other => fail wrong_kind(i, other, "Double"),
+    }
+}
+
+/// Text in column `i`; `.None` for NULL.
+pub fn Row.text(r: Row, i: u64) -> Option<str> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        other => fail wrong_kind(i, other, "Text"),
+    }
+}
+
+/// Binary data in column `i`; `.None` for NULL. Text is returned as its UTF-8 bytes.
+pub fn Row.bytes(r: Row, i: u64) -> Option<Vec<u8>> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Bytes(b) => .Some(b.clone()),
+        .Text(s) => .Some(std.bytes.of_str(s)),
+        other => fail wrong_kind(i, other, "Bytes"),
+    }
+}
+
+/// Date in column `i`; `.None` for NULL.
+pub fn Row.date(r: Row, i: u64) -> Option<std.time.Date> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Date(d) => .Some(d),
+        other => fail wrong_kind(i, other, "Date"),
+    }
+}
+
+/// Time of day in column `i`; `.None` for NULL.
+pub fn Row.time(r: Row, i: u64) -> Option<std.time.TimeOfDay> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Time(t) => .Some(t),
+        other => fail wrong_kind(i, other, "Time"),
+    }
+}
+
+/// Timestamp in column `i`; `.None` for NULL. Firebird 2.5 timestamps carry no time zone.
+pub fn Row.timestamp(r: Row, i: u64) -> Option<std.time.DateTime> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Timestamp(t) => .Some(t),
+        other => fail wrong_kind(i, other, "Timestamp"),
+    }
+}
+
+/// BLOB address in column `i`; `.None` for NULL. Only with `Config.load_blobs` set to false.
+pub fn Row.blob(r: Row, i: u64) -> Option<BlobId> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Blob(id) => .Some(id),
+        other => fail wrong_kind(i, other, "Blob"),
+    }
+}
+
+// --- Dates and times --------------------------------------------------------------------------
+
+priv fn date_from_wire(days: i32) -> std.time.Date fails { Error } {
+    let n: i64 = days.to_i64() - UNIX_EPOCH_DAY
+    if n < std.time.CIVIL_MIN_DAY || n > std.time.CIVIL_MAX_DAY { fail Error.Codec("date ${days} is out of range") }
+    std.time.civil_from_days(n)
+}
+
+priv fn date_to_wire(d: std.time.Date) -> i32 fails { Error } {
+    if d.year < 1 || d.year > 9999 { fail Error.Codec("year ${d.year} is outside of 1 to 9999") }
+    (std.time.days_from_civil(d) + UNIX_EPOCH_DAY).to_i32()
+}
+
+priv fn time_from_wire(ticks: u32) -> std.time.TimeOfDay fails { Error } {
+    if ticks >= TICKS_PER_DAY { fail Error.Codec("time ${ticks} is out of range") }
+    let secs: u32 = ticks / TICKS_PER_SECOND
+    std.time.TimeOfDay {
+        hour: std.time.Hour((secs / 3600).to_u8()),
+        minute: std.time.Minute((secs / 60 % 60).to_u8()),
+        second: std.time.Second((secs % 60).to_u8()),
+        nano: std.time.Nano(ticks % TICKS_PER_SECOND * 100000),
+    }
+}
+
+/// Digits beyond 1/10000 of a second are cut off.
+priv fn time_to_wire(t: std.time.TimeOfDay) -> u32 {
+    let hour: u8 = t.hour
+    let minute: u8 = t.minute
+    let second: u8 = t.second
+    let nano: u32 = t.nano
+    (hour.to_u32() * 3600 + minute.to_u32() * 60 + second.to_u32()) * TICKS_PER_SECOND + nano / 100000
+}
+
+// --- Rows -------------------------------------------------------------------------------------
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push((v >> 8 & 0xff).to_u8())
+}
+
+priv fn put_blr_header(mut out: Vec<u8>, columns: u64) {
+    out.push(BLR_VERSION5)
+    out.push(BLR_BEGIN)
+    out.push(BLR_MESSAGE)
+    out.push(0)
+    // Every value is followed by its null flag.
+    push_u16_le(mut out, (columns * 2).to_u32())
+}
+
+priv fn put_blr_null_flag(mut out: Vec<u8>) {
+    out.push(BLR_SHORT)
+    out.push(0)
+}
+
+priv fn put_blr_footer(mut out: Vec<u8>) {
+    out.push(BLR_END)
+    out.push(BLR_EOC)
+}
+
+/// Message description asking the server for rows shaped like `columns`.
+priv fn build_row_blr(columns: [Column]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_blr_header(mut out, columns.len())
+    for col in columns {
+        match col.sql_type {
+            .Char | .Null => {
+                out.push(BLR_TEXT)
+                push_u16_le(mut out, col.length.to_u32())
+            },
+            .Varchar => {
+                out.push(BLR_VARYING)
+                push_u16_le(mut out, col.length.to_u32())
+            },
+            .SmallInt => put_blr_scaled(mut out, BLR_SHORT, col.scale),
+            .Integer => put_blr_scaled(mut out, BLR_LONG, col.scale),
+            .BigInt => put_blr_scaled(mut out, BLR_INT64, col.scale),
+            .Float => out.push(BLR_FLOAT),
+            .Double => out.push(BLR_DOUBLE),
+            .Date => out.push(BLR_DATE),
+            .Time => out.push(BLR_TIME),
+            .Timestamp => out.push(BLR_TIMESTAMP),
+            .Blob => put_blr_scaled(mut out, BLR_QUAD, 0),
+        }
+        put_blr_null_flag(mut out)
+    }
+    put_blr_footer(mut out)
+    out
+}
+
+priv fn put_blr_scaled(mut out: Vec<u8>, code: u8, scale: i32) {
+    out.push(code)
+    out.push((scale & 0xff).to_u8())
+}
+
+/// Text from the server: UTF-8 becomes `Value.Text`, anything else stays `Value.Bytes`.
+priv fn text_value(move data: Vec<u8>) -> Value {
+    if std.bytes.is_valid_utf8(data) { Value.Text(data.into_str_lossy()) } else { Value.Bytes(move data) }
+}
+
+priv fn exact_value(n: i64, scale: i32) -> Value fails { Error } {
+    if scale == 0 { return Value.Int(n) }
+    if scale > 0 || scale < -18 { fail Error.Codec("unexpected scale ${scale}") }
+    try { Value.Decimal(decimal.Decimal.from_i64_scale(n, (-scale).to_u8())?) } catch { _ => fail Error.Codec("unexpected scale ${scale}") }
+}
+
+/// Removes the blanks a server adds to fill a `CHAR` column.
+priv fn trim_blanks(mut data: Vec<u8>) {
+    let n: u64 = data.len()
+    while n > 0 && data[n - 1] == ' ' { n -= 1 }
+    data.truncate(n)
+}
+
+/// Reads one row; values of NULL columns are present on the wire but mean nothing.
+priv fn take_row(mut w: Wire, columns: [Column]) -> Row needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let values: Vec<Value> = Vec.with_capacity(columns.len())
+    let bad: Option<Error> = .None
+    for col in columns {
+        let raw: RawValue = take_raw(mut w, col)?
+        if take_i32(mut w)? != 0 {
+            values.push(.Null)
+            continue
+        }
+        // Finish reading the row before reporting a bad value, so the stream stays in step.
+        let v: Value = try { decode_raw(move raw, col)? } catch {
+            err => {
+                bad = .Some(err)
+                Value.Null
+            }
+        }
+        values.push(move v)
+    }
+    if bad is .Some(err) { fail err }
+    Row { values: move values }
+}
+
+/// Undecoded column value.
+priv enum RawValue {
+    Data(Vec<u8>),
+    Word(i32),
+    Long(i64),
+    Pair { date: i32, time: i32 },
+}
+
+priv fn take_raw(mut w: Wire, col: Column) -> RawValue needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match col.sql_type {
+        .Char | .Null => .Data(take_padded(mut w, col.length.to_u64())?),
+        .Varchar => .Data(take_opaque(mut w, col.length.to_u32())?),
+        .SmallInt | .Integer | .Float | .Date | .Time => .Word(take_i32(mut w)?),
+        .BigInt | .Double | .Blob => .Long(take_i64(mut w)?),
+        .Timestamp => {
+            let date: i32 = take_i32(mut w)?
+            let time: i32 = take_i32(mut w)?
+            .Pair { date, time }
+        },
+    }
+}
+
+priv fn decode_raw(move raw: RawValue, col: Column) -> Value fails { Error } {
+    match move raw {
+        .Data(data) => {
+            if col.sub_type & 0xff == CHARSET_OCTETS { return Value.Bytes(move data) }
+            if col.sql_type is .Char { trim_blanks(mut data) }
+            text_value(move data)
+        },
+        .Word(n) => match col.sql_type {
+            .Float => Value.Double(std.f32.from_bits(n.to_u32()).to_f64()),
+            .Date => Value.Date(date_from_wire(n)?),
+            .Time => Value.Time(time_from_wire(n.to_u32())?),
+            _ => exact_value(n.to_i64(), col.scale)?,
+        },
+        .Long(n) => match col.sql_type {
+            .Double => Value.Double(std.f64.from_bits(n.to_u64())),
+            .Blob => Value.Blob(BlobId { raw: n }),
+            _ => exact_value(n, col.scale)?,
+        },
+        .Pair { date, time } => Value.Timestamp(std.time.DateTime { date: date_from_wire(date)?, time: time_from_wire(time.to_u32())? }),
+    }
+}
+
+// --- Parameters -------------------------------------------------------------------------------
+
+/// Longest text or binary value that fits into a message; longer ones need a BLOB parameter.
+priv const MAX_TEXT_PARAM: u64 = 32765
+
+/// Appends the type of one parameter to `blr` and its value with null flag to `data`.
+priv fn put_param(mut blr: Vec<u8>, mut data: Vec<u8>, v: Value) fails { Error } {
+    let is_null: bool = false
+    match v {
+        .Null => {
+            put_text_param(mut blr, mut data, [])?
+            is_null = true
+        },
+        .Int(n) => {
+            put_blr_scaled(mut blr, BLR_INT64, 0)
+            data.push_u64_be(n.to_u64())
+        },
+        .Decimal(d) => put_decimal_param(mut blr, mut data, d)?,
+        .Double(d) => {
+            blr.push(BLR_DOUBLE)
+            data.push_u64_be(d.to_bits())
+        },
+        .Text(s) => put_text_param(mut blr, mut data, std.bytes.of_str(s))?,
+        .Bytes(b) => put_text_param(mut blr, mut data, b)?,
+        .Date(d) => {
+            blr.push(BLR_DATE)
+            put_i32(mut data, date_to_wire(d)?)
+        },
+        .Time(t) => {
+            blr.push(BLR_TIME)
+            data.push_u32_be(time_to_wire(t))
+        },
+        .Timestamp(t) => {
+            blr.push(BLR_TIMESTAMP)
+            put_i32(mut data, date_to_wire(t.date)?)
+            data.push_u32_be(time_to_wire(t.time))
+        },
+        .Blob(id) => {
+            put_blr_scaled(mut blr, BLR_QUAD, 0)
+            data.push_u64_be(id.raw.to_u64())
+        },
+    }
+    put_blr_null_flag(mut blr)
+    put_i32(mut data, if is_null { -1 } else { 0 })
+}
+
+priv fn put_text_param(mut blr: Vec<u8>, mut data: Vec<u8>, bytes: [u8]) fails { Error } {
+    if bytes.len() > MAX_TEXT_PARAM { fail Error.Codec("value of ${bytes.len()} bytes is too long for a parameter that is not a BLOB") }
+    blr.push(BLR_TEXT)
+    push_u16_le(mut blr, bytes.len().to_u32())
+    data.push_bytes(bytes)
+    put_padding(mut data, bytes.len())
+}
+
+/// Sends a decimal as a scaled 64-bit integer, or as text when it has more digits than that.
+priv fn put_decimal_param(mut blr: Vec<u8>, mut data: Vec<u8>, d: decimal.Decimal) fails { Error } {
+    let (lo, hi, negative, scale): (u64, u32, bool, u8) = decimal.Decimal.to_parts(d)
+    if hi != 0 || lo > std.i64.MAX.to_u64() || scale > 18 {
+        put_text_param(mut blr, mut data, std.bytes.of_str(d.to_str()))?
+        return
+    }
+    let n: i64 = if negative { -lo.to_i64() } else { lo.to_i64() }
+    put_blr_scaled(mut blr, BLR_INT64, -scale.to_i32())
+    data.push_u64_be(n.to_u64())
+}

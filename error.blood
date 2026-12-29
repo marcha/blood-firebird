@@ -1,0 +1,187 @@
+/// Client errors and structured Firebird server errors.
+namespace firebird
+
+priv const GDS_ARITH: i32 = 335544321
+priv const GDS_CONVERSION: i32 = 335544334
+priv const GDS_DEADLOCK: i32 = 335544336
+priv const GDS_IO_ERROR: i32 = 335544344
+priv const GDS_LOCK_CONFLICT: i32 = 335544345
+priv const GDS_NOT_VALID: i32 = 335544347
+priv const GDS_NO_DUP: i32 = 335544349
+priv const GDS_NO_PRIV: i32 = 335544352
+priv const GDS_READ_ONLY_TRANS: i32 = 335544361
+priv const GDS_RANDOM: i32 = 335544382
+priv const GDS_SQLERR: i32 = 335544436
+priv const GDS_FOREIGN_KEY: i32 = 335544466
+priv const GDS_LOGIN: i32 = 335544472
+priv const GDS_LOCK_TIMEOUT: i32 = 335544510
+priv const GDS_EXCEPTION: i32 = 335544517
+priv const GDS_CHECK: i32 = 335544558
+priv const GDS_DSQL_ERROR: i32 = 335544569
+priv const GDS_COLUMN_UNKNOWN: i32 = 335544578
+priv const GDS_TABLE_UNKNOWN: i32 = 335544580
+priv const GDS_PROCEDURE_UNKNOWN: i32 = 335544581
+priv const GDS_TOKEN_UNKNOWN: i32 = 335544634
+priv const GDS_UNIQUE_KEY: i32 = 335544665
+priv const GDS_CANCELLED: i32 = 335544794
+priv const GDS_STACK_TRACE: i32 = 335544842
+priv const GDS_COMMAND_END: i32 = 335544851
+priv const GDS_SHUTDOWN: i32 = 335544856
+priv const GDS_CONCURRENT_TRANS: i32 = 335544878
+priv const GDS_TRUNCATION: i32 = 335544914
+
+/// One entry of a Firebird status vector: a numeric code and the arguments the server sent for it.
+@derive(Eq, Show)
+pub struct ErrorItem {
+    pub code: i32 = 0,
+    pub args: Vec<str> = [],
+}
+
+/// Error reported by the Firebird server.
+///
+/// `items` holds every code of the status vector in server order. Firebird servers send codes and
+/// arguments, not text, so `message` is worded by this driver.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub items: Vec<ErrorItem> = [],
+    pub sql_code: i32 = 0,
+    pub sql_state: str = "",
+    pub message: str = "",
+}
+
+/// True when the status vector contains the Firebird error code `code`.
+pub fn ServerError.has(e: ServerError, code: i32) -> bool {
+    for item in e.items {
+        if item.code == code { return true }
+    }
+    false
+}
+
+/// First Firebird error code of the status vector, or `0` when it is empty.
+pub fn ServerError.code(e: ServerError) -> i32 {
+    if e.items.len() == 0 { 0 } else { e.items[0].code }
+}
+
+/// True for a primary key, unique constraint, or unique index violation.
+pub fn ServerError.is_unique(e: ServerError) -> bool { e.has(GDS_UNIQUE_KEY) || e.has(GDS_NO_DUP) }
+
+/// True for a foreign key violation.
+pub fn ServerError.is_foreign_key(e: ServerError) -> bool { e.has(GDS_FOREIGN_KEY) }
+
+/// True for a `CHECK` constraint violation.
+pub fn ServerError.is_check(e: ServerError) -> bool { e.has(GDS_CHECK) }
+
+/// True when a column or domain rejected the value, which includes `NOT NULL` violations.
+pub fn ServerError.is_not_valid(e: ServerError) -> bool { e.has(GDS_NOT_VALID) }
+
+/// True for a deadlock, an update conflict, a lock conflict, or an expired lock wait. Rolling the
+/// transaction back and running it again may succeed.
+pub fn ServerError.is_lock_conflict(e: ServerError) -> bool {
+    e.has(GDS_DEADLOCK) || e.has(GDS_LOCK_CONFLICT) || e.has(GDS_LOCK_TIMEOUT)
+}
+
+/// True when the server refused the user name or password.
+pub fn ServerError.is_login(e: ServerError) -> bool { e.has(GDS_LOGIN) }
+
+/// True when a `CREATE EXCEPTION` exception was raised by PSQL code.
+pub fn ServerError.is_exception(e: ServerError) -> bool { e.has(GDS_EXCEPTION) }
+
+/// Everything that can go wrong in this package.
+@derive(Eq, Show)
+pub enum Error {
+    /// A `Config` field is missing or out of range.
+    Config(str),
+    /// The network failed or a deadline passed. The connection is closed.
+    Io(str),
+    /// The server sent something this driver cannot interpret. The connection is closed.
+    Protocol(str),
+    /// The server refused a request. The connection stays usable, except when connecting.
+    Server(ServerError),
+    /// A value cannot be converted between Blood and Firebird.
+    Codec(str),
+    /// The connection was closed by an earlier failure.
+    Closed,
+    /// The request needs something this driver does not provide.
+    Unsupported(str),
+}
+
+/// Driver wording for common codes; `@1` and `@2` stand for the server arguments.
+priv fn describe_code(code: i32) -> str {
+    match code {
+        GDS_ARITH => "arithmetic overflow, division by zero, or value too long",
+        GDS_CONVERSION => "cannot convert string \"@1\"",
+        GDS_DEADLOCK => "deadlock or update conflict",
+        GDS_IO_ERROR => "server file error in \"@1\" on \"@2\"",
+        GDS_LOCK_CONFLICT => "record is locked by another transaction",
+        GDS_NOT_VALID => "column @1 does not accept value \"@2\"",
+        GDS_NO_DUP => "duplicate value in unique index \"@1\"",
+        GDS_NO_PRIV => "missing @1 permission on @2 @3",
+        GDS_READ_ONLY_TRANS => "write attempted in a read-only transaction",
+        GDS_RANDOM => "@1",
+        GDS_SQLERR => "SQL code @1",
+        GDS_FOREIGN_KEY => "foreign key \"@1\" on table \"@2\" violated",
+        GDS_LOGIN => "user name or password rejected",
+        GDS_LOCK_TIMEOUT => "timed out waiting for a lock",
+        GDS_EXCEPTION => "exception @1",
+        GDS_CHECK => "check constraint @1 on @2 violated",
+        GDS_DSQL_ERROR => "SQL error",
+        GDS_COLUMN_UNKNOWN => "unknown column",
+        GDS_TABLE_UNKNOWN => "unknown table",
+        GDS_PROCEDURE_UNKNOWN => "unknown procedure",
+        GDS_TOKEN_UNKNOWN => "unexpected token at line @1, column @2",
+        GDS_UNIQUE_KEY => "primary or unique key \"@1\" on table \"@2\" violated",
+        GDS_CANCELLED => "operation cancelled",
+        GDS_STACK_TRACE => "@1",
+        GDS_COMMAND_END => "unexpected end of statement at line @1, column @2",
+        GDS_SHUTDOWN => "server closed the attachment",
+        GDS_CONCURRENT_TRANS => "conflicting transaction @1",
+        GDS_TRUNCATION => "string too long",
+        _ => "",
+    }
+}
+
+/// Replaces `@1` to `@9` in `template` with `args`; a missing argument becomes empty.
+priv fn expand_template(template: str, args: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < template.len() {
+        let c: u8 = template.byte(i)
+        let next: u8 = if i + 1 < template.len() { template.byte(i + 1) } else { 0 }
+        if c == '@' && next >= '1' && next <= '9' {
+            let n: u64 = (next - '1').to_u64()
+            if n < args.len() { out.push_str(args[n]) }
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Text of one status item. Codes without driver wording show the number and all arguments.
+priv fn describe_item(item: ErrorItem) -> str {
+    let template: str = describe_code(item.code)
+    if template != "" { return expand_template(template, item.args) }
+    if item.args.len() == 0 { return "Firebird error ${item.code}" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("Firebird error ${item.code} (")
+    for i in 0u64..item.args.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(item.args[i])
+    }
+    out.push_str(")")
+    out.into_str_lossy()
+}
+
+/// Joins the texts of all status items with `; `.
+priv fn describe_items(items: [ErrorItem]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for item in items {
+        let text: str = describe_item(item)
+        if text == "" { continue }
+        if out.len() > 0 { out.push_str("; ") }
+        out.push_str(text)
+    }
+    out.into_str_lossy()
+}

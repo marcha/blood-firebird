@@ -1,0 +1,302 @@
+/// Connection, login, and transaction tests against a scripted server on an in-memory network.
+namespace firebird
+
+/// Both ends of an in-memory TCP connection: client, server.
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move client)
+            fail err
+        }
+    }
+    (client, server)
+}
+
+/// Reads everything the client has sent so far.
+priv fn srv_read(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0 {
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { break }
+    }
+    buf.into_vec()
+}
+
+priv fn srv_send(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(fd, data)?) } catch { err => .Err(err) }
+    assert res is .Ok(_)
+}
+
+/// `op_accept` for protocol 12.
+priv fn srv_accept(mut out: Vec<u8>) {
+    out.push_bytes(ints([3, -32756, 1, 3]))
+}
+
+/// Successful `op_response`.
+priv fn srv_ok(mut out: Vec<u8>, handle: i32, id: u64, data: [u8]) {
+    put_i32(mut out, 9)
+    put_i32(mut out, handle)
+    out.push_u64_be(id)
+    put_opaque(mut out, data)
+    // Success is a status vector with code zero.
+    out.push_bytes(ints([1, 0, 0]))
+}
+
+/// `op_response` with error `code` and one string argument.
+priv fn srv_fail(mut out: Vec<u8>, code: i32, arg: str) {
+    out.push_bytes(ints([9, 0, 0, 0, 0, 1, code, 2]))
+    put_str(mut out, arg)
+    put_i32(mut out, 0)
+}
+
+priv fn test_config() -> Config {
+    Config { host: "127.0.0.1", database: "test.fdb", user: "TESTER", password: "secret" }
+}
+
+/// Connects over an in-memory socket to a server that has already sent `script` after the login.
+priv fn open_scripted(cfg: Config, script: [u8]) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
+    let reply: Vec<u8> = []
+    srv_accept(mut reply)
+    srv_ok(mut reply, 7, 0, [])
+    reply.push_bytes(script)
+    let conn: Result<Conn, Error> = try {
+        srv_send(server, reply)
+        let t: Transport = transport_open(move client)?
+        .Ok(connect_over(cfg, move t, NO_DEADLINE)?)
+    } catch { err => .Err(err) }
+    match move conn {
+        .Ok(c) => {
+            let _ = srv_read(server) ?? []
+            (move c, move server)
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move server)
+            fail err
+        },
+    }
+}
+
+/// Operation code and integers of a request without variable-length fields.
+priv fn ints(xs: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs { put_i32(mut out, x) }
+    out
+}
+
+test "login sends the documented packets and close detaches" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let reply: Vec<u8> = []
+        srv_accept(mut reply)
+        // Keep-alive packets may precede any answer.
+        put_i32(mut reply, 71)
+        srv_ok(mut reply, 7, 0, [])
+        srv_ok(mut reply, 0, 0, [])
+        srv_send(server, reply)
+
+        {
+            let t: Transport = transport_open(move client)?
+            let conn: Conn = connect_over(test_config(), move t, NO_DEADLINE)?
+            defer conn.close()
+            assert conn.protocol() == 12
+            assert conn.db == 7
+            assert !conn.in_tx()
+            assert !conn.is_closed()
+
+            let want: Vec<u8> = ints([1, 19, 3, 1])
+            put_str(mut want, "test.fdb")
+            put_i32(mut want, 3)
+            put_opaque(mut want, [1, 5, 'b', 'l', 'o', 'o', 'd', 4, 5, 'b', 'l', 'o', 'o', 'd', 6, 0])
+            want.push_bytes(ints([10, 1, 0, 3, 2]))
+            want.push_bytes(ints([-32757, 1, 0, 3, 4]))
+            want.push_bytes(ints([-32756, 1, 0, 3, 6]))
+            want.push_bytes(ints([19, 0]))
+            put_str(mut want, "test.fdb")
+            let dpb: Vec<u8> = [1, 63, 4, 3, 0, 0, 0, 48, 4, 'U', 'T', 'F', '8', 28, 6]
+            dpb.push_str("TESTER")
+            dpb.push_bytes([29, 6])
+            dpb.push_str("secret")
+            dpb.push_bytes([74, 14])
+            dpb.push_str("blood-firebird")
+            dpb.push_bytes([77, 1, 1])
+            put_opaque(mut want, dpb)
+            assert srv_read(server)? == want
+        }
+        assert srv_read(server)? == ints([21, 7, 6])
+    }
+}
+
+test "a refused login reports the server error and closes the socket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
+        let reply: Vec<u8> = []
+        srv_accept(mut reply)
+        put_i32(mut reply, 9)
+        reply.push_bytes(ints([0, 0, 0, 0, 1, 335544472, 0]))
+        srv_send(server, reply)
+        let got: Result<(), Error> = try {
+            let t: Transport = transport_open(move client)?
+            connect_over(test_config(), move t, NO_DEADLINE)?.close()
+            .Ok(())
+        } catch { err => .Err(err) }
+        std.sys.Net.close_quiet(move server)
+        match got {
+            .Err(.Server(e)) => {
+                assert e.is_login()
+                assert e.message == "user name or password rejected"
+            },
+            _ => assert false,
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "servers without a common protocol and broken streams are reported" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cases: [([i32; 4], str); 4] = [
+            ([4, 0, 0, 0], "Unsupported"),
+            ([3, -32755, 1, 3], "Protocol"),
+            ([3, -32756, 1, 5], "Protocol"),
+            ([99, 0, 0, 0], "Protocol"),
+        ]
+        for (reply, want) in cases {
+            let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
+            srv_send(server, ints(reply))
+            let got: Option<Error> = try {
+                let t: Transport = transport_open(move client)?
+                connect_over(test_config(), move t, NO_DEADLINE)?.close()
+                .None
+            } catch { err => .Some(err) }
+            std.sys.Net.close_quiet(move server)
+            match want {
+                "Unsupported" => assert got is .Some(.Unsupported(_)),
+                _ => assert got is .Some(.Protocol(_)),
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "configuration mistakes are found before dialing" {
+    let ok: Config = test_config()
+    check_config(ok)?
+    for field in ["host", "port", "database", "user", "password"] {
+        let cfg: Config = test_config()
+        match field {
+            "host" => { cfg.host = "" },
+            "port" => { cfg.port = 0 },
+            "database" => { cfg.database = "" },
+            "user" => { cfg.user = "" },
+            _ => { cfg.password = std.text.repeat("x", 256) },
+        }
+        let got: Option<Error> = try {
+            check_config(cfg)?
+            .None
+        } catch { err => .Some(err) }
+        assert got is .Some(.Config(_))
+    }
+}
+
+test "transaction options become a parameter block" {
+    assert build_tpb(TxOptions {}) == [3, 9, 6, 15, 17]
+    assert build_tpb(TxOptions { isolation: .Snapshot, read_only: true, lock_wait: .NoWait }) == [3, 8, 7, 2]
+    assert build_tpb(TxOptions { isolation: .ReadCommittedNoVersion, lock_wait: .Seconds(300) })
+        == [3, 9, 6, 21, 4, 44, 1, 0, 0, 15, 18]
+    assert build_tpb(TxOptions { isolation: .TableStability }) == [3, 9, 6, 1]
+}
+
+test "tx commits on success and rolls back on failure" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_ok(mut script, 0, 0, [])
+        srv_ok(mut script, 22, 0, [])
+        srv_ok(mut script, 0, 0, [])
+        srv_ok(mut script, 0, 0, [])
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+
+        let n: i32 = conn.tx({ c => if c.in_tx() { 5 } else { 0 } })?
+        assert n == 5
+        assert !conn.in_tx()
+        let want: Vec<u8> = ints([29, 7])
+        put_opaque(mut want, [3, 9, 6, 15, 17])
+        want.push_bytes(ints([30, 21]))
+        assert srv_read(server)? == want
+
+        let nested: Result<(), Error> = try {
+            conn.tx({ c => c.tx({ _ => () })? })?
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert nested is .Err(.Unsupported(_))
+        assert !conn.in_tx()
+        assert !conn.is_closed()
+        let sent: Vec<u8> = srv_read(server)?
+        assert sent[sent.len() - 8..] == ints([31, 22])
+    }
+}
+
+test "a failed commit is rolled back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_fail(mut script, 335544336, "")
+        srv_ok(mut script, 0, 0, [])
+        srv_ok(mut script, 0, 0, [])
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let got: Result<(), Error> = try {
+            conn.tx({ _ => () })?
+            .Ok(())
+        } catch { err => .Err(err) }
+        match got {
+            .Err(.Server(e)) => assert e.is_lock_conflict(),
+            _ => assert false,
+        }
+        assert !conn.in_tx()
+        let sent: Vec<u8> = srv_read(server)?
+        assert sent[sent.len() - 16..] == ints([30, 21, 31, 21])
+    }
+}
+
+test "a silent server runs into the timeout and the connection is closed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cfg: Config = test_config()
+        cfg.io_timeout_ms = 2000
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(cfg, [])?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let first: Result<(), Error> = try {
+            conn.tx({ _ => () })?
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert first == .Err(.Io("server did not answer in time"))
+        assert conn.is_closed()
+        let second: Result<(), Error> = try {
+            conn.tx({ _ => () })?
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert second == .Err(.Closed)
+    }
+}
+
+test "a dropped connection is an error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), [])?
+        defer conn.close()
+        std.sys.Net.close_quiet(move server)
+        let got: Result<(), Error> = try {
+            conn.tx({ _ => () })?
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert got is .Err(.Io(_))
+        assert conn.is_closed()
+    }
+}

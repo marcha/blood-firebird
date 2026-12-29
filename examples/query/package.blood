@@ -1,0 +1,9 @@
+/// Runs one read-only query and prints its rows.
+Package {
+    name: "query"
+    entry: "query.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "firebird", source: .Path { path: "../.." }, caps: [.Clock, .Net] }
+    ]
+}

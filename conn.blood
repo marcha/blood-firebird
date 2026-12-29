@@ -1,0 +1,209 @@
+/// Connecting, logging in, closing, and transactions.
+namespace firebird
+
+/// Longest wait for the server to confirm that the connection ends.
+priv const CLOSE_TIMEOUT_MS: u64 = 5000
+
+/// Open connection to one database. Linear: release it with `Conn.close`.
+///
+/// Statements run one at a time. Outside of `Conn.tx` every statement gets its own transaction,
+/// which is committed when the statement succeeds and rolled back when it fails.
+pub linear struct Conn {
+    priv wire: Wire,
+    priv db: i32,
+    priv tx: Option<i32>,
+    priv tx_options: TxOptions,
+    priv load_blobs: bool,
+    priv protocol: i32,
+}
+
+/// Connects and logs in.
+pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_config(cfg)?
+    let deadline: u64 = deadline_after(cfg.connect_timeout_ms)
+    let transport: Transport = transport_dial(cfg.host, cfg.port, deadline)?
+    connect_over(cfg, move transport, deadline)?
+}
+
+/// Logs in over an open transport, closing it on failure.
+priv fn connect_over(cfg: Config, move transport: Transport, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let w: Wire = wire_new(move transport, cfg.io_timeout_ms, deadline)
+    let res: Result<(i32, i32), Error> = try {
+        let protocol: i32 = negotiate(mut w, cfg)?
+        let db: i32 = attach(mut w, cfg)?
+        .Ok((protocol, db))
+    } catch { err => .Err(err) }
+    // The request buffer held the password.
+    w.tx.zeroize()
+    match move res {
+        .Ok((protocol, db)) => {
+            w.deadline = NO_DEADLINE
+            Conn { wire: move w, db, tx: .None, tx_options: cfg.tx, load_blobs: cfg.load_blobs, protocol }
+        },
+        .Err(err) => {
+            wire_close(move w)
+            fail err
+        },
+    }
+}
+
+/// Agrees on a protocol version and returns it.
+priv fn negotiate(mut w: Wire, cfg: Config) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_CONNECT)
+    put_i32(mut w.tx, OP_ATTACH)
+    put_i32(mut w.tx, CONNECT_VERSION)
+    put_i32(mut w.tx, ARCH_GENERIC)
+    put_str(mut w.tx, cfg.database)
+    // Version number and preference; from 11 on Firebird marks its versions with the top bit.
+    let versions: [(u32, i32); 3] = [(10, 2), (0xffff800b, 4), (0xffff800c, 6)]
+    put_i32(mut w.tx, versions.len().to_i32())
+    let ident: Vec<u8> = []
+    put_item(mut ident, CNCT_USER, "blood")
+    put_item(mut ident, CNCT_HOST, "blood")
+    put_item(mut ident, CNCT_USER_VERIFICATION, "")
+    put_opaque(mut w.tx, ident)
+    for (version, weight) in versions {
+        w.tx.push_u32_be(version)
+        put_i32(mut w.tx, ARCH_GENERIC)
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, PTYPE_BATCH_SEND)
+        put_i32(mut w.tx, weight)
+    }
+    flush(mut w)?
+
+    let op: i32 = take_op(mut w)?
+    if op == OP_REJECT { fail Error.Unsupported("the server does not speak protocol 10, 11 or 12") }
+    if op == OP_RESPONSE {
+        let _ = take_response_body(mut w, op)?
+        fail protocol_error(mut w, "unexpected response while connecting")
+    }
+    if op != OP_ACCEPT { fail protocol_error(mut w, "unexpected operation ${op} while connecting") }
+    let version: i32 = take_i32(mut w)? & 0x7fff
+    let arch: i32 = take_i32(mut w)?
+    let delivery: i32 = take_i32(mut w)? & ACCEPT_TYPE_MASK
+    if version < 10 || version > 12 { fail protocol_error(mut w, "server chose protocol ${version}") }
+    if arch != ARCH_GENERIC { fail protocol_error(mut w, "server chose architecture ${arch}") }
+    if delivery > PTYPE_BATCH_SEND { fail protocol_error(mut w, "server chose packet type ${delivery}") }
+    version
+}
+
+/// Tag, one length byte, and data; the caller guarantees at most 255 bytes.
+priv fn put_item(mut out: Vec<u8>, tag: u8, s: str) {
+    out.push(tag)
+    out.push(s.len().to_u8())
+    out.push_str(s)
+}
+
+/// Logs in to the database and returns its handle.
+priv fn attach(mut w: Wire, cfg: Config) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let dpb: Vec<u8> = [DPB_VERSION1]
+    dpb.push(DPB_SQL_DIALECT)
+    dpb.push(4)
+    dpb.push_u32_le(SQL_DIALECT.to_u32())
+    put_item(mut dpb, DPB_LC_CTYPE, "UTF8")
+    put_item(mut dpb, DPB_USER_NAME, cfg.user)
+    put_item(mut dpb, DPB_PASSWORD, cfg.password)
+    if cfg.role != "" { put_item(mut dpb, DPB_SQL_ROLE_NAME, cfg.role) }
+    if cfg.process_name != "" { put_item(mut dpb, DPB_PROCESS_NAME, cfg.process_name) }
+    dpb.push(DPB_UTF8_FILENAME)
+    dpb.push(1)
+    dpb.push(1)
+
+    begin(mut w, OP_ATTACH)
+    put_i32(mut w.tx, 0)
+    put_str(mut w.tx, cfg.database)
+    put_opaque(mut w.tx, dpb)
+    dpb.zeroize()
+    flush(mut w)?
+    take_response(mut w)?.handle
+}
+
+/// Detaches from the database and closes the socket. Never fails: a server that does not confirm
+/// within five seconds is left alone.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn { wire, db, .. } = move c
+    if !wire.broken {
+        wire.deadline = deadline_after(CLOSE_TIMEOUT_MS)
+        detach(mut wire, db) ?? ()
+    }
+    wire_close(move wire)
+}
+
+priv fn detach(mut w: Wire, db: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_DETACH)
+    put_i32(mut w.tx, db)
+    flush(mut w)?
+    let _ = take_response(mut w)?
+    begin(mut w, OP_DISCONNECT)
+    flush(mut w)?
+}
+
+/// True after a network or protocol failure; every further request fails with `Error.Closed`.
+pub fn Conn.is_closed(c: Conn) -> bool { c.wire.broken }
+
+/// True inside of `Conn.tx`.
+pub fn Conn.in_tx(c: Conn) -> bool { c.tx is .Some(_) }
+
+/// Agreed protocol version: 10, 11 or 12.
+pub fn Conn.protocol(c: Conn) -> i32 { c.protocol }
+
+/// Runs `body` in a transaction with the options from `Config.tx`. Commits when `body` returns
+/// and rolls back when it fails.
+@inline
+pub fn Conn.tx<T>(mut c: Conn, body: |mut Conn| -> T from { body } fails E,) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, E } {
+    let opts: TxOptions = c.tx_options
+    c.tx_with(opts, body)?
+}
+
+/// As `Conn.tx`, with other transaction options.
+@inline
+pub fn Conn.tx_with<T>(mut c: Conn, opts: TxOptions, body: |mut Conn| -> T from { body } fails E,) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, E } {
+    if c.in_tx() { fail Error.Unsupported("transactions cannot be nested; use SAVEPOINT") }
+    c.tx = .Some(start_tx(mut c.wire, c.db, opts)?)
+    defer { abandon_tx(mut c) }
+    let out: T = body(mut c)?
+    commit_active(mut c)?
+    out
+}
+
+/// Commits the transaction of `Conn.tx`. After a failed commit the transaction is still active, so
+/// it stays in `c.tx` for `abandon_tx`.
+priv fn commit_active(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.tx is .Some(tx) {
+        end_tx(mut c.wire, OP_COMMIT, tx)?
+        c.tx = .None
+    }
+}
+
+/// Rolls back the transaction of `Conn.tx` unless it was committed.
+priv fn abandon_tx(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.tx is .Some(tx) {
+        c.tx = .None
+        rollback_quiet(mut c.wire, tx)
+    }
+}
+
+priv fn start_tx(mut w: Wire, db: i32, opts: TxOptions) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_TRANSACTION)
+    put_i32(mut w.tx, db)
+    put_opaque(mut w.tx, build_tpb(opts))
+    flush(mut w)?
+    take_response(mut w)?.handle
+}
+
+/// Ends transaction `tx` with `OP_COMMIT` or `OP_ROLLBACK`.
+priv fn end_tx(mut w: Wire, op: i32, tx: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, op)
+    put_i32(mut w.tx, tx)
+    flush(mut w)?
+    let _ = take_response(mut w)?
+}
+
+/// Rolls back; when even that fails the connection is unusable, because the transaction would
+/// stay open and hold its locks.
+priv fn rollback_quiet(mut w: Wire, tx: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if w.broken { return }
+    // Cleared again only when the server has confirmed the rollback.
+    let done: Option<()> = try { .Some(end_tx(mut w, OP_ROLLBACK, tx)?) } catch { err => { let _ = err; .None } }
+    if done is .None { w.broken = true }
+}

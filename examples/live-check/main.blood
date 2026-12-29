@@ -1,0 +1,222 @@
+/// Checks the driver against a real Firebird 2.5 server:
+///
+///     FIREBIRD_HOST=localhost FIREBIRD_DATABASE=employee FIREBIRD_PASSWORD=... \
+///         blood run live_check.main
+///
+/// All transactions are read-only and only system tables are read. With the argument `blobs` it
+/// also sends BLOB parameters, which the server keeps in the database file until the transaction
+/// ends.
+namespace live_check
+
+/// Counts the results and prints one line for each.
+@derive(Copy)
+struct Report {
+    passed: u64 = 0,
+    failed: u64 = 0,
+}
+
+fn Report.add(mut r: Report, name: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    if ok {
+        r.passed += 1
+        std.sys.Stdio.eprintln("ok    $name")
+    } else {
+        r.failed += 1
+        std.sys.Stdio.eprintln("FAIL  $name: $detail")
+    }
+}
+
+/// First column of the first row of a query.
+fn scalar(mut c: firebird.Conn, sql: str, params: [firebird.Value]) -> firebird.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { firebird.Error } {
+    let res = c.query(sql, params)?
+    if res.rows.len() == 0 || res.rows[0].len() == 0 { fail firebird.Error.Codec("no rows") }
+    res.rows[0].values[0].clone()
+}
+
+fn expect(mut r: Report, mut c: firebird.Conn, name: str, sql: str, params: [firebird.Value], want: firebird.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let got = scalar(mut c, sql, params)?
+        r.add(name, got == want, "got $got, want $want")
+    } catch { e => r.add(name, false, "$e") }
+}
+
+/// Sends `v` as a parameter of type `sql_type` and expects `want` back.
+fn round_trip(mut r: Report, mut c: firebird.Conn, sql_type: str, v: firebird.Value, want: firebird.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    expect(mut r, mut c, "$sql_type <- $v", "SELECT CAST(? AS $sql_type) FROM RDB$$DATABASE", [v.clone()], want)
+}
+
+/// As `round_trip`, for values that come back unchanged.
+fn same(mut r: Report, mut c: firebird.Conn, sql_type: str, v: firebird.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    round_trip(mut r, mut c, sql_type, v, v)
+}
+
+fn dec(s: str) -> firebird.Value fails { firebird.Error } {
+    let d = try { decimal.Decimal.parse_exact(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } | decimal.Inexact { .. } => fail firebird.Error.Codec("bad decimal $s"),
+    }
+    .Decimal(d)
+}
+
+fn moment(y: i32, mo: std.time.Month, d: std.time.Day, h: std.time.Hour, mi: std.time.Minute, s: std.time.Second, nano: std.time.Nano) -> std.time.DateTime fails { firebird.Error } {
+    let date = try { std.time.date(y, mo, d)? } catch { std.Malformed { .. } => fail firebird.Error.Codec("bad date") }
+    std.time.DateTime { date, time: std.time.TimeOfDay { hour: h, minute: mi, second: s, nano } }
+}
+
+fn check_types(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { firebird.Error } {
+    for n in [-32768i64, 0, 32767] { same(mut r, mut c, "SMALLINT", .Int(n)) }
+    for n in [-2147483648i64, 2147483647] { same(mut r, mut c, "INTEGER", .Int(n)) }
+    for n in [std.i64.MIN, -1, std.i64.MAX] { same(mut r, mut c, "BIGINT", .Int(n)) }
+    same(mut r, mut c, "NUMERIC(4, 1)", dec("-12.5")?)
+    same(mut r, mut c, "NUMERIC(9, 3)", dec("123456.789")?)
+    same(mut r, mut c, "NUMERIC(15, 2)", dec("-9999999999999.99")?)
+    same(mut r, mut c, "DECIMAL(18, 4)", dec("0.0001")?)
+    round_trip(mut r, mut c, "NUMERIC(15, 2)", .Int(25), dec("25.00")?)
+    round_trip(mut r, mut c, "NUMERIC(15, 2)", .Text("7.25"), dec("7.25")?)
+    same(mut r, mut c, "FLOAT", .Double(1.5))
+    same(mut r, mut c, "DOUBLE PRECISION", .Double(-0.1))
+    round_trip(mut r, mut c, "DOUBLE PRECISION", dec("2.5")?, .Double(2.5))
+
+    let stamp = moment(2026, 2, 28, 23, 59, 58, 123400000)?
+    let early = moment(1, 1, 1, 0, 0, 0, 0)?
+    let late = moment(9999, 12, 31, 23, 59, 59, 999900000)?
+    for t in [stamp, early, late] {
+        same(mut r, mut c, "TIMESTAMP", .Timestamp(t))
+        same(mut r, mut c, "DATE", .Date(t.date))
+        same(mut r, mut c, "TIME", .Time(t.time))
+    }
+    // The server's own reading of what was sent, and of what it sends.
+    expect(mut r, mut c, "date as text", "SELECT CAST(CAST(? AS DATE) AS VARCHAR(10)) FROM RDB$$DATABASE", [.Date(stamp.date)], .Text("2026-02-28"))
+    expect(mut r, mut c, "time literal", "SELECT CAST('23:59:58.1234' AS TIME) FROM RDB$$DATABASE", [], .Time(stamp.time))
+
+    let text = "šđčćž ŠĐČĆŽ"
+    same(mut r, mut c, "VARCHAR(40) CHARACTER SET UTF8", .Text("$text € 漢"))
+    same(mut r, mut c, "VARCHAR(40) CHARACTER SET WIN1250", .Text(text.clone()))
+    same(mut r, mut c, "VARCHAR(40) CHARACTER SET UTF8", .Text(""))
+    same(mut r, mut c, "VARCHAR(40) CHARACTER SET UTF8", .Text("blanks at the end  "))
+    same(mut r, mut c, "CHAR(20) CHARACTER SET WIN1250", .Text(text.clone()))
+    same(mut r, mut c, "CHAR(20) CHARACTER SET UTF8", .Text(text))
+    same(mut r, mut c, "VARCHAR(10) CHARACTER SET OCTETS", .Bytes([0, 0x9a, 0xff, 0x41]))
+    same(mut r, mut c, "VARCHAR(8000) CHARACTER SET UTF8", .Text(std.text.repeat("š", 8000)))
+    for t in ["SMALLINT", "BIGINT", "NUMERIC(15, 2)", "DOUBLE PRECISION", "DATE", "TIME", "TIMESTAMP", "CHAR(5)", "VARCHAR(5)"] {
+        same(mut r, mut c, t, .Null)
+    }
+    let count = "SELECT COUNT(*) FROM RDB$$DATABASE WHERE ? IS NULL"
+    expect(mut r, mut c, "? IS NULL with NULL", count, [.Null], .Int(1))
+    expect(mut r, mut c, "? IS NULL with a value", count, [.Int(5)], .Int(0))
+}
+
+fn check_results(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { firebird.Error } {
+    // More than one batch, compared with an aggregate over the same rows.
+    let rows = "SELECT FIRST 1234 a.RDB$$FIELD_ID AS N FROM RDB$$RELATION_FIELDS a, RDB$$RELATION_FIELDS b"
+    let all = c.query(rows, [])?
+    r.add("1234 rows", all.rows.len() == 1234, "got ${all.rows.len()}")
+    let sum = 0i64
+    for row in all.rows { sum += row.int(0)? ?? 0 }
+    expect(mut r, mut c, "sum over 1234 rows", "SELECT SUM(N) FROM ($rows)", [], .Int(sum))
+    let none = c.query("SELECT 1 FROM RDB$$DATABASE WHERE 1 = 0", [])?
+    r.add("no rows", none.rows.len() == 0 && none.columns.len() == 1, "$none")
+
+    // Hundreds of columns: their description does not fit into one answer.
+    let names = ["t${i}.*" for i in 0u64..20]
+    let tables = ["RDB$$RELATION_FIELDS t${i}" for i in 0u64..20]
+    let wide = c.query("SELECT FIRST 1 ${std.text.join(names, ", ")} FROM ${std.text.join(tables, ", ")}", [])?
+    let per_table = scalar(mut c, "SELECT COUNT(*) FROM RDB$$RELATION_FIELDS WHERE RDB$$RELATION_NAME = ?", [.Text("RDB$$RELATION_FIELDS")])?
+    r.add("wide row", firebird.Value.Int((wide.columns.len() / 20).to_i64()) == per_table && wide.columns.len() % 20 == 0, "${wide.columns.len()} columns, $per_table per table")
+    let regular = true
+    for i in 20u64..wide.columns.len() { regular = regular && wide.columns[i] == wide.columns[i - 20] }
+    r.add("wide row description", regular, "columns of the same table differ")
+
+    // The server's own character count of the longest BLOB texts.
+    let texts = c.query("SELECT FIRST 5 RDB$$TRIGGER_SOURCE, CHAR_LENGTH(RDB$$TRIGGER_SOURCE) FROM RDB$$TRIGGERS WHERE RDB$$TRIGGER_SOURCE IS NOT NULL ORDER BY 2 DESC", [])?
+    for row in texts.rows {
+        let got = std.text.char_count(row.text(0)? ?? "").to_i64()
+        let want = row.int(1)? ?? -1
+        r.add("BLOB with $want characters", got == want, "got $got")
+    }
+}
+
+fn check_session(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { firebird.Error } {
+    expect(
+        mut r,
+        mut c,
+        "program name and character set",
+        "SELECT TRIM(MON$$REMOTE_PROCESS) || ' ' || MON$$CHARACTER_SET_ID FROM MON$$ATTACHMENTS WHERE MON$$ATTACHMENT_ID = CURRENT_CONNECTION",
+        [],
+        .Text("blood-firebird 4"),
+    )
+    // Isolation, read-only flag and lock timeout, as the server understood them.
+    let cases = [
+        (firebird.TxOptions { isolation: .ReadCommitted, read_only: true, lock_wait: .Wait }, "2 1 -1"),
+        (firebird.TxOptions { isolation: .ReadCommittedNoVersion, read_only: true, lock_wait: .NoWait }, "3 1 0"),
+        (firebird.TxOptions { isolation: .Snapshot, read_only: true, lock_wait: firebird.LockWait.Seconds(7) }, "1 1 7"),
+    ]
+    let sql = "SELECT MON$$ISOLATION_MODE || ' ' || MON$$READ_ONLY || ' ' || MON$$LOCK_TIMEOUT FROM MON$$TRANSACTIONS WHERE MON$$TRANSACTION_ID = CURRENT_TRANSACTION"
+    for (opts, want) in cases {
+        let got = c.tx_with(opts) { t => scalar(mut t, sql, [])? }?
+        r.add("transaction options $want", got == firebird.Value.Text(want.clone()), "got $got")
+    }
+    let id = "SELECT CURRENT_TRANSACTION FROM RDB$$DATABASE"
+    let (a, b) = c.tx() { t => (scalar(mut t, id, [])?, scalar(mut t, id, [])?) }?
+    let outside = scalar(mut c, id, [])?
+    r.add("one transaction inside of tx", a == b && a != outside, "$a $b $outside")
+}
+
+fn check_errors(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cases = [
+        ("SELECT * FROM NO_SUCH_TABLE", -204i32),
+        ("SELECT NO_SUCH_COLUMN FROM RDB$$DATABASE", -206),
+        ("SELEKT 1", -104),
+        ("SELECT CAST('abc' AS INTEGER) FROM RDB$$DATABASE", -413),
+        ("SELECT 1 / 0 FROM RDB$$DATABASE", -802),
+    ]
+    for (sql, want) in cases {
+        try {
+            let got = scalar(mut c, sql, [])?
+            r.add(sql, false, "got $got instead of an error")
+        } catch {
+            firebird.Error.Server(e) => {
+                r.add("$sql -> ${e.message}", e.sql_code == want, "SQL code ${e.sql_code}, want $want")
+            },
+            e => r.add(sql, false, "$e"),
+        }
+    }
+    expect(mut r, mut c, "connection works after errors", "SELECT 1 FROM RDB$$DATABASE", [], .Int(1))
+}
+
+fn check_blobs(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    same(mut r, mut c, "BLOB SUB_TYPE TEXT CHARACTER SET UTF8", .Text("šđčćž"))
+    same(mut r, mut c, "BLOB SUB_TYPE BINARY", .Bytes([0, 0xff, 1]))
+    // Three segments, cut between characters.
+    let long: str = "x${std.text.repeat("š", 40000)}"
+    try {
+        let got = scalar(mut c, "SELECT CAST(? AS BLOB SUB_TYPE TEXT CHARACTER SET UTF8) FROM RDB$$DATABASE", [.Text(long.clone())])?
+        r.add("BLOB of 80001 bytes", got == firebird.Value.Text(long), "the text changed")
+    } catch { e => r.add("BLOB of 80001 bytes", false, "$e") }
+}
+
+fn run(mut r: Report, blobs: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error } {
+    let c = firebird.connect(firebird.Config {
+        host: std.os.env("FIREBIRD_HOST") ?? "localhost",
+        database: std.os.env("FIREBIRD_DATABASE") ?? "",
+        user: std.os.env("FIREBIRD_USER") ?? "SYSDBA",
+        password: std.os.env("FIREBIRD_PASSWORD") ?? "",
+        io_timeout_ms: 60000,
+        tx: firebird.TxOptions { read_only: true },
+    })?
+    defer c.close()
+    let engine = scalar(mut c, "SELECT RDB$$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM RDB$$DATABASE", [])?
+    std.sys.Stdio.eprintln("server $engine, protocol ${c.protocol()}")
+    check_types(mut r, mut c)?
+    check_results(mut r, mut c)?
+    check_session(mut r, mut c)?
+    check_errors(mut r, mut c)
+    if blobs { check_blobs(mut r, mut c) }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let blobs = args.len() == 1 && args[0] == "blobs"
+    let r = Report {}
+    try { run(mut r, blobs)? } catch { e => r.add("run", false, "$e") }
+    std.sys.Stdio.eprintln("${r.passed} passed, ${r.failed} failed")
+    if r.failed == 0 { 0 } else { 1 }
+}

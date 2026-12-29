@@ -1,0 +1,177 @@
+/// Non-blocking TCP stream with monotonic deadlines over `std.sys.{Net, Dns, Poll, Clock}`.
+namespace firebird
+
+priv const READ_CHUNK: u64 = 65536
+priv const NO_DEADLINE: u64 = std.u64.MAX
+
+/// Longest single poll, so that cancelling the task scope is noticed.
+priv const POLL_SLICE_NS: u64 = 100000000
+
+/// Open socket together with the poller that watches it. Release with `transport_close`.
+priv linear struct Transport {
+    priv fd: std.os.Fd,
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv interest: std.sys.Interest,
+}
+
+priv fn io_error(err: std.sys.IoError) -> Error { Error.Io(std.text.show(err)) }
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock { return true }
+    if err.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+/// Converts a timeout in milliseconds (`0` = none) into a monotonic deadline.
+priv fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0 { return NO_DEADLINE }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1000000))
+}
+
+/// Remaining connect timeout, rounded up to a whole millisecond.
+priv fn connect_timeout(deadline: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { Error } {
+    if deadline == NO_DEADLINE { return .None }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail Error.Io("connection timed out") }
+    let ms: u64 = (deadline - now - 1) / 1000000 + 1
+    .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() })
+}
+
+/// Connects to `host:port`, trying every resolved address until `deadline`.
+priv fn transport_dial(host: str, port: u16, deadline: u64) -> Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if parse_ip(host) is .Some(ip) {
+        let fd: std.os.Fd = dial_addr(ip, port, deadline)?
+        return transport_open(move fd)?
+    }
+    let names: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { err => fail Error.Io(std.text.show(err)) }
+    let last: Error = Error.Io("host name has no addresses")
+    for name in names {
+        let ip: std.sys.IpAddr = match parse_ip(name) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let dialed: Result<std.os.Fd, Error> = try { .Ok(dial_addr(ip, port, deadline)?) } catch { err => .Err(err) }
+        match move dialed {
+            .Ok(fd) => return transport_open(move fd)?,
+            .Err(err) => { last = err },
+        }
+    }
+    fail last
+}
+
+priv fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn dial_addr(ip: std.sys.IpAddr, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let timeout: Option<std.os.Timespec> = connect_timeout(deadline)?
+    try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)? } catch { err => fail io_error(err) }
+}
+
+/// Takes over a connected socket, closing it when it cannot be prepared.
+priv fn transport_open(move fd: std.os.Fd) -> Transport needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let opened: Result<std.sys.Poller, Error> = try { .Ok(open_poller(fd, want)?) } catch { err => .Err(err) }
+    match move opened {
+        .Ok(poll) => Transport { fd: move fd, poll: move poll, events: [], interest: want },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn open_poller(fd: std.os.Fd, want: std.sys.Interest) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail io_error(err) }
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { err => fail io_error(err) }
+    let failed: Option<Error> = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, want)?
+        .None
+    } catch { err => .Some(io_error(err)) }
+    if failed is .Some(err) {
+        std.sys.Poll.close(mut poll) ?? ()
+        fail err
+    }
+    poll
+}
+
+/// Closes the poller and the socket, ignoring close errors.
+priv fn transport_close(move t: Transport) needs { std.sys.Net, std.sys.Poll } {
+    let Transport { fd, poll, .. } = move t
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn check_cancelled() fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error.Io("task cancelled") }
+}
+
+/// Waits until the socket is ready for `flag`, or fails when `deadline` passes.
+priv fn transport_wait(mut t: Transport, flag: std.sys.InterestFlag, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let want: std.sys.Interest = std.sys.Interest.of(flag)
+    if t.interest != want {
+        try {
+            std.sys.Poll.modify_fd(mut t.poll, t.fd.borrow(), std.sys.Token { raw: 1 }, want)?
+        } catch { err => fail io_error(err) }
+        t.interest = want
+    }
+    while true {
+        check_cancelled()?
+        let timeout: Option<u64> = .None
+        if deadline != NO_DEADLINE {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline { fail Error.Io("server did not answer in time") }
+            timeout = .Some(std.num.min<u64>(deadline - now, POLL_SLICE_NS))
+        }
+        t.events.clear()
+        let ready: u64 = try { std.sys.Poll.wait(mut t.poll, mut t.events, timeout)? } catch {
+            err => if err.is_interrupted() { 0 } else { fail io_error(err) }
+        }
+        if ready > 0 { return }
+    }
+}
+
+/// Appends at least one byte to `dst`; end of stream is an error because the protocol never ends
+/// with unread answers.
+priv fn transport_read(mut t: Transport, mut dst: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let blocked: bool = false
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(t.fd, mut dst, READ_CHUNK)?) } catch {
+            err => {
+                if is_would_block(err) {
+                    blocked = true
+                } else if !err.is_interrupted() {
+                    fail io_error(err)
+                }
+                .None
+            }
+        }
+        if got is .Some(n) {
+            if n == 0 { fail Error.Io("server closed the connection") }
+            return
+        }
+        if blocked { transport_wait(mut t, .Readable, deadline)? }
+    }
+}
+
+/// Sends all of `data`.
+priv fn transport_write(mut t: Transport, data: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let empty: [u8; 0] = []
+    let at: u64 = 0
+    while at < data.len() {
+        let blocked: bool = false
+        let wrote: u64 = try { std.sys.Net.send_vectored2(t.fd, data[at..], empty)? } catch {
+            err => {
+                if is_would_block(err) {
+                    blocked = true
+                } else if !err.is_interrupted() {
+                    fail io_error(err)
+                }
+                0
+            }
+        }
+        at += wrote
+        if blocked { transport_wait(mut t, .Writable, deadline)? }
+    }
+}

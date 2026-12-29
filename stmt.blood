@@ -1,0 +1,447 @@
+/// Preparing, describing, and running SQL statements.
+namespace firebird
+
+priv const INFO_BUFFER: i32 = 32000
+priv const FETCH_ROWS: i32 = 400
+/// The server keeps the length in 16 bits and would silently cut a longer statement.
+priv const MAX_SQL_BYTES: u64 = 65535
+
+/// Result of one statement.
+@derive(Eq, Show)
+pub struct QueryResult {
+    /// Result columns; empty for statements without a result.
+    pub columns: Vec<Column> = [],
+    pub rows: Vec<Row> = [],
+    /// Inserted, updated, and deleted rows, not counting the work of triggers.
+    pub affected: u64 = 0,
+}
+
+/// Index of the column called `name`, which Firebird stores in upper case unless it was quoted.
+pub fn QueryResult.index_of(r: QueryResult, name: str) -> Option<u64> {
+    for i in 0u64..r.columns.len() {
+        if r.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs one statement and returns all of its rows. `?` in `sql` stands for the next of `params`.
+///
+/// Inside of `Conn.tx` the statement is part of that transaction. `COMMIT`, `ROLLBACK` and
+/// `SET TRANSACTION` are refused; `SAVEPOINT` statements work.
+pub fn Conn.query(mut c: Conn, sql: str, params: [Value]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.tx is .Some(tx) { return run(mut c, tx, sql, params)? }
+    let tx: i32 = start_tx(mut c.wire, c.db, c.tx_options)?
+    try {
+        let res: QueryResult = run(mut c, tx, sql, params)?
+        end_tx(mut c.wire, OP_COMMIT, tx)?
+        res
+    } catch {
+        err => {
+            rollback_quiet(mut c.wire, tx)
+            fail err
+        }
+    }
+}
+
+/// Runs one statement and returns the number of rows it changed.
+pub fn Conn.execute(mut c: Conn, sql: str, params: [Value]) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.query(sql, params)?.affected
+}
+
+/// Prepares, runs, and drops a statement in transaction `tx`.
+priv fn run(mut c: Conn, tx: i32, sql: str, params: [Value]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if sql.len() > MAX_SQL_BYTES { fail Error.Codec("statement is longer than ${MAX_SQL_BYTES} bytes") }
+    let load_blobs: bool = c.load_blobs
+    begin(mut c.wire, OP_ALLOCATE_STATEMENT)
+    put_i32(mut c.wire.tx, c.db)
+    flush(mut c.wire)?
+    let stmt: i32 = take_response(mut c.wire)?.handle
+    let res: Result<QueryResult, Error> = try { .Ok(run_stmt(mut c.wire, tx, stmt, sql, params)?) } catch { err => .Err(err) }
+    if !c.wire.broken { drop_stmt(mut c.wire, stmt)? }
+    match move res {
+        .Ok(out) => {
+            if load_blobs { load_row_blobs(mut c.wire, tx, mut out)? }
+            out
+        },
+        .Err(err) => fail err,
+    }
+}
+
+priv fn drop_stmt(mut w: Wire, stmt: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_FREE_STATEMENT)
+    put_i32(mut w.tx, stmt)
+    put_i32(mut w.tx, DSQL_DROP)
+    flush(mut w)?
+    let _ = take_response(mut w)?
+}
+
+priv fn run_stmt(mut w: Wire, tx: i32, stmt: i32, sql: str, params: [Value]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let plan: Prepared = prepare(mut w, tx, stmt, sql)?
+    if plan.kind == STMT_START_TRANS || plan.kind == STMT_COMMIT || plan.kind == STMT_ROLLBACK {
+        fail Error.Unsupported("transaction statements are not allowed; use Conn.tx")
+    }
+    if params.len() != plan.params.len() {
+        fail Error.Codec("statement has ${plan.params.len()} parameters, got ${params.len()} values")
+    }
+
+    // Parameters go first: writing a BLOB is a request of its own.
+    let blr: Vec<u8> = []
+    let data: Vec<u8> = []
+    put_blr_header(mut blr, params.len())
+    for i in 0u64..params.len() {
+        put_bound_param(mut w, tx, mut blr, mut data, params[i], plan.params[i])?
+    }
+    put_blr_footer(mut blr)
+
+    let returns_row: bool = plan.kind == STMT_EXEC_PROCEDURE && plan.columns.len() > 0
+    begin(mut w, if returns_row { OP_EXECUTE2 } else { OP_EXECUTE })
+    put_i32(mut w.tx, stmt)
+    put_i32(mut w.tx, tx)
+    if params.len() == 0 {
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, 0)
+    } else {
+        put_opaque(mut w.tx, blr)
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, 1)
+        w.tx.push_bytes(data)
+    }
+    let row_blr: Vec<u8> = build_row_blr(plan.columns)
+    if returns_row {
+        put_opaque(mut w.tx, row_blr)
+        put_i32(mut w.tx, 0)
+    }
+    flush(mut w)?
+
+    let rows: Vec<Row> = []
+    if returns_row {
+        take_single_row(mut w, plan.columns, mut rows)?
+    } else {
+        let _ = take_response(mut w)?
+    }
+    if plan.kind == STMT_SELECT || plan.kind == STMT_SELECT_FOR_UPD {
+        fetch_all(mut w, stmt, row_blr, plan.columns, mut rows)?
+    }
+    let affected: u64 = match plan.kind {
+        STMT_INSERT | STMT_UPDATE | STMT_DELETE | STMT_EXEC_PROCEDURE => affected_rows(mut w, stmt)?,
+        _ => 0,
+    }
+    QueryResult { columns: plan.columns.clone(), rows: move rows, affected }
+}
+
+/// Encodes one parameter for the type `col` the server expects.
+priv fn put_bound_param(mut w: Wire, tx: i32, mut blr: Vec<u8>, mut data: Vec<u8>, v: Value, col: Column) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match col.sql_type {
+        .Blob => match v {
+            .Text(s) => {
+                let id: BlobId = blob_write(mut w, tx, std.bytes.of_str(s))?
+                put_param(mut blr, mut data, Value.Blob(id))?
+            },
+            .Bytes(b) => {
+                let id: BlobId = blob_write(mut w, tx, b)?
+                put_param(mut blr, mut data, Value.Blob(id))?
+            },
+            _ => put_param(mut blr, mut data, v)?,
+        },
+        // `? IS NULL` looks only at the null flag.
+        .Null => {
+            let marker: Value = if v is .Null { Value.Null } else { Value.Text("") }
+            put_param(mut blr, mut data, marker)?
+        },
+        _ => put_param(mut blr, mut data, v)?,
+    }
+}
+
+/// Answer of `OP_EXECUTE2`: an optional row, then the usual response.
+priv fn take_single_row(mut w: Wire, columns: [Column], mut rows: Vec<Row>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let op: i32 = take_op(mut w)?
+    if op != OP_SQL_RESPONSE {
+        let _ = take_response_body(mut w, op)?
+        return
+    }
+    let bad: Option<Error> = .None
+    if take_i32(mut w)? > 0 { collect_row(mut w, columns, mut rows, mut bad)? }
+    let _ = take_response(mut w)?
+    if bad is .Some(err) { fail err }
+}
+
+/// Reads one row into `rows`. A value that cannot be converted is kept in `bad`, so that the
+/// caller can first read the rest of the answer.
+priv fn collect_row(mut w: Wire, columns: [Column], mut rows: Vec<Row>, mut bad: Option<Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { rows.push(take_row(mut w, columns)?) } catch {
+        err => {
+            if w.broken { fail err }
+            if bad is .None { bad = .Some(err) }
+        }
+    }
+}
+
+/// Fetches all rows in batches.
+priv fn fetch_all(mut w: Wire, stmt: i32, row_blr: [u8], columns: [Column], mut rows: Vec<Row>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let bad: Option<Error> = .None
+    let more: bool = true
+    while more {
+        begin(mut w, OP_FETCH)
+        put_i32(mut w.tx, stmt)
+        put_opaque(mut w.tx, row_blr)
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, FETCH_ROWS)
+        flush(mut w)?
+        let before: u64 = rows.len()
+        while true {
+            let op: i32 = take_op(mut w)?
+            if op != OP_FETCH_RESPONSE {
+                let _ = take_response_body(mut w, op)?
+                fail protocol_error(mut w, "unexpected response to a fetch")
+            }
+            let status: i32 = take_i32(mut w)?
+            let count: i32 = take_i32(mut w)?
+            if status == 100 {
+                more = false
+                break
+            }
+            if status != 0 { fail protocol_error(mut w, "unknown fetch status ${status}") }
+            if count == 0 { break }
+            collect_row(mut w, columns, mut rows, mut bad)?
+        }
+        if bad is .Some(err) { fail err.clone() }
+        if more && rows.len() == before { fail protocol_error(mut w, "server returned an empty batch") }
+    }
+}
+
+/// Replaces BLOB addresses in `out` with BLOB contents.
+priv fn load_row_blobs(mut w: Wire, tx: i32, mut out: QueryResult) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for i in 0u64..out.columns.len() {
+        if !(out.columns[i].sql_type is .Blob) { continue }
+        let is_text: bool = out.columns[i].sub_type == 1
+        for r in 0u64..out.rows.len() {
+            if out.rows[r].values[i] is .Blob(id) {
+                let data: Vec<u8> = blob_read(mut w, tx, id)?
+                out.rows[r].values[i] = if is_text { text_value(move data) } else { Value.Bytes(move data) }
+            }
+        }
+    }
+}
+
+/// Asks how many rows the statement changed.
+priv fn affected_rows(mut w: Wire, stmt: i32) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let data: Vec<u8> = statement_info(mut w, stmt, [INFO_SQL_RECORDS, INFO_END])?
+    if data.len() < 3 || data[0] != INFO_SQL_RECORDS { return 0 }
+    let total: u64 = 0
+    let at: u64 = 3
+    while at < data.len() && data[at] != INFO_END {
+        let tag: u8 = data[at]
+        let n: i32 = info_int(mut w, data, mut at)?
+        if tag == INFO_REQ_INSERT_COUNT || tag == INFO_REQ_UPDATE_COUNT || tag == INFO_REQ_DELETE_COUNT {
+            total += n.to_u32().to_u64()
+        }
+    }
+    total
+}
+
+priv fn statement_info(mut w: Wire, stmt: i32, items: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_INFO_SQL)
+    put_i32(mut w.tx, stmt)
+    put_i32(mut w.tx, 0)
+    put_opaque(mut w.tx, items)
+    put_i32(mut w.tx, INFO_BUFFER)
+    flush(mut w)?
+    take_response(mut w)?.data
+}
+
+// --- Describing -------------------------------------------------------------------------------
+
+/// Kind, result columns, and parameters of a prepared statement.
+priv struct Prepared {
+    priv kind: i32,
+    priv columns: Vec<Column>,
+    priv params: Vec<Column>,
+}
+
+/// Description of the columns or of the parameters while it is being collected.
+@derive(Default)
+priv struct Section {
+    priv columns: Vec<Column> = [],
+    priv types: Vec<i32> = [],
+    /// Completely described entries.
+    priv done: u64 = 0,
+    /// `.None` until the server has announced the number of entries.
+    priv total: Option<u64> = .None,
+}
+
+priv fn section_complete(s: Section) -> bool {
+    match s.total {
+        .Some(n) => s.done >= n,
+        .None => false,
+    }
+}
+
+priv fn section_items(section: u8) -> Vec<u8> {
+    [
+        section, INFO_SQL_DESCRIBE_VARS, INFO_SQL_SQLDA_SEQ, INFO_SQL_TYPE, INFO_SQL_SUB_TYPE,
+        INFO_SQL_SCALE, INFO_SQL_LENGTH, INFO_SQL_FIELD, INFO_SQL_RELATION, INFO_SQL_ALIAS,
+        INFO_SQL_DESCRIBE_END,
+    ]
+}
+
+priv fn prepare(mut w: Wire, tx: i32, stmt: i32, sql: str) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let items: Vec<u8> = [INFO_SQL_STMT_TYPE]
+    items.push_bytes(section_items(INFO_SQL_SELECT))
+    items.push_bytes(section_items(INFO_SQL_BIND))
+    begin(mut w, OP_PREPARE_STATEMENT)
+    put_i32(mut w.tx, tx)
+    put_i32(mut w.tx, stmt)
+    put_i32(mut w.tx, SQL_DIALECT)
+    put_str(mut w.tx, sql)
+    put_opaque(mut w.tx, items)
+    put_i32(mut w.tx, INFO_BUFFER)
+    flush(mut w)?
+    let data: Vec<u8> = take_response(mut w)?.data
+
+    let kind: i32 = 0
+    let select: Section = Section {}
+    let bind: Section = Section {}
+    parse_info(mut w, data, mut kind, mut select, mut bind)?
+    // A long description does not fit into one answer; ask for the missing entries.
+    while !section_complete(select) {
+        let done: u64 = select.done
+        let more: Vec<u8> = statement_info(mut w, stmt, rest_items(INFO_SQL_SELECT, done))?
+        parse_info(mut w, more, mut kind, mut select, mut bind)?
+        if !section_complete(select) && select.done == done { fail protocol_error(mut w, "incomplete column description") }
+    }
+    while !section_complete(bind) {
+        let done: u64 = bind.done
+        let more: Vec<u8> = statement_info(mut w, stmt, rest_items(INFO_SQL_BIND, done))?
+        parse_info(mut w, more, mut kind, mut select, mut bind)?
+        if !section_complete(bind) && bind.done == done { fail protocol_error(mut w, "incomplete parameter description") }
+    }
+    Prepared { kind, columns: finish_section(move select)?, params: finish_section(move bind)? }
+}
+
+/// Request for the entries of `section` after the first `done`.
+priv fn rest_items(section: u8, done: u64) -> Vec<u8> {
+    let items: Vec<u8> = [INFO_SQL_SQLDA_START, 2]
+    push_u16_le(mut items, (done + 1).to_u32())
+    items.push_bytes(section_items(section))
+    items
+}
+
+/// Reads tag, two-byte length, and integer at `at`, moving `at` behind them.
+priv fn info_int(mut w: Wire, data: [u8], mut at: u64) -> i32 fails { Error } {
+    let (from, to): (u64, u64) = info_span(mut w, data, mut at)?
+    let v: u32 = 0
+    let shift: u32 = 0
+    if to - from > 4 { fail protocol_error(mut w, "statement information holds a ${to - from}-byte number") }
+    for i in from..to {
+        v = v | data[i].to_u32() << shift
+        shift += 8
+    }
+    // Shorter numbers are signed as well.
+    if shift > 0 && shift < 32 && v >> (shift - 1) & 1 == 1 { v = v | std.u32.MAX << shift }
+    v.to_i32()
+}
+
+priv fn info_text(mut w: Wire, data: [u8], mut at: u64) -> str fails { Error } {
+    let (from, to): (u64, u64) = info_span(mut w, data, mut at)?
+    std.text.from_utf8_lossy(data[from..to])
+}
+
+/// Range of the value whose tag is at `at`; moves `at` behind it.
+priv fn info_span(mut w: Wire, data: [u8], mut at: u64) -> (u64, u64) fails { Error } {
+    if at + 3 > data.len() { fail protocol_error(mut w, "truncated statement information") }
+    let from: u64 = at + 3
+    let to: u64 = from + std.bytes.load_u16_le(data, at + 1).to_u64()
+    if to > data.len() { fail protocol_error(mut w, "truncated statement information") }
+    at = to
+    (from, to)
+}
+
+/// Adds the information in `data` to `kind`, `select`, and `bind`.
+priv fn parse_info(mut w: Wire, data: [u8], mut kind: i32, mut select: Section, mut bind: Section) fails { Error } {
+    let at: u64 = 0
+    let in_bind: bool = false
+    while at < data.len() {
+        let tag: u8 = data[at]
+        match tag {
+            INFO_END | INFO_TRUNCATED => return,
+            INFO_ERROR => fail protocol_error(mut w, "server refused to describe the statement"),
+            INFO_SQL_SELECT => {
+                in_bind = false
+                at += 1
+            },
+            INFO_SQL_BIND => {
+                in_bind = true
+                at += 1
+            },
+            INFO_SQL_STMT_TYPE => { kind = info_int(mut w, data, mut at)? },
+            _ => if in_bind {
+                parse_section_item(mut w, data, mut at, mut bind)?
+            } else {
+                parse_section_item(mut w, data, mut at, mut select)?
+            },
+        }
+    }
+}
+
+priv fn parse_section_item(mut w: Wire, data: [u8], mut at: u64, mut s: Section) fails { Error } {
+    let tag: u8 = data[at]
+    if tag == INFO_SQL_DESCRIBE_END {
+        at += 1
+        s.done = s.columns.len()
+        return
+    }
+    if tag == INFO_SQL_DESCRIBE_VARS {
+        s.total = .Some(info_int(mut w, data, mut at)?.to_u32().to_u64())
+        return
+    }
+    if tag == INFO_SQL_SQLDA_SEQ {
+        let seq: u64 = info_int(mut w, data, mut at)?.to_u32().to_u64()
+        // Drop an entry that an earlier answer cut short.
+        s.columns.truncate(s.done)
+        s.types.truncate(s.done)
+        if seq != s.done + 1 { fail protocol_error(mut w, "column ${seq} described out of order") }
+        s.columns.push(Column {})
+        s.types.push(0)
+        return
+    }
+    if s.columns.len() == s.done { fail protocol_error(mut w, "column information ${tag} without a column") }
+    let i: u64 = s.columns.len() - 1
+    match tag {
+        INFO_SQL_TYPE => { s.types[i] = info_int(mut w, data, mut at)? },
+        INFO_SQL_SUB_TYPE => { s.columns[i].sub_type = info_int(mut w, data, mut at)? },
+        INFO_SQL_SCALE => { s.columns[i].scale = info_int(mut w, data, mut at)? },
+        INFO_SQL_LENGTH => { s.columns[i].length = info_int(mut w, data, mut at)? },
+        INFO_SQL_FIELD => { s.columns[i].field = info_text(mut w, data, mut at)? },
+        INFO_SQL_RELATION => { s.columns[i].relation = info_text(mut w, data, mut at)? },
+        INFO_SQL_ALIAS => { s.columns[i].name = info_text(mut w, data, mut at)? },
+        _ => { let _ = info_span(mut w, data, mut at)? },
+    }
+}
+
+/// Translates the numeric types of a complete section.
+priv fn finish_section(move s: Section) -> Vec<Column> fails { Error } {
+    let Section { columns, types, .. } = move s
+    for i in 0u64..columns.len() {
+        // The lowest bit says that the column accepts NULL.
+        columns[i].nullable = types[i] & 1 == 1
+        if columns[i].name == "" { columns[i].name = columns[i].field.clone() }
+        columns[i].sql_type = match types[i] & -2 {
+            SQL_TEXT => .Char,
+            SQL_VARYING => .Varchar,
+            SQL_SHORT => .SmallInt,
+            SQL_LONG => .Integer,
+            SQL_INT64 => .BigInt,
+            SQL_FLOAT => .Float,
+            SQL_DOUBLE | SQL_D_FLOAT => .Double,
+            SQL_DATE => .Date,
+            SQL_TIME => .Time,
+            SQL_TIMESTAMP => .Timestamp,
+            SQL_BLOB | SQL_QUAD => .Blob,
+            SQL_NULL => .Null,
+            SQL_ARRAY => fail Error.Unsupported("column ${columns[i].name} is an ARRAY"),
+            other => fail Error.Unsupported("column ${columns[i].name} has unknown type ${other}"),
+        }
+    }
+    move columns
+}

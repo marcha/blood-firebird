@@ -1,0 +1,484 @@
+/// Statement, value, and BLOB tests against a scripted server on an in-memory network.
+namespace firebird
+
+priv struct TestColumn {
+    name: str,
+    kind: i32,
+    sub_type: i32 = 0,
+    scale: i32 = 0,
+    length: i32 = 0,
+}
+
+priv fn info_num(mut out: Vec<u8>, tag: u8, v: i32) {
+    out.push_bytes([tag, 4, 0])
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn info_str(mut out: Vec<u8>, tag: u8, s: str) {
+    out.push_bytes([tag, s.len().to_u8(), 0])
+    out.push_str(s)
+}
+
+/// Description of entries `from..to` of `cols` in `section`.
+priv fn info_section(mut out: Vec<u8>, section: u8, cols: [TestColumn], from: u64, to: u64) {
+    out.push(section)
+    info_num(mut out, 7, cols.len().to_i32())
+    for i in from..to {
+        info_num(mut out, 9, i.to_i32() + 1)
+        info_num(mut out, 11, cols[i].kind)
+        info_num(mut out, 12, cols[i].sub_type)
+        info_num(mut out, 13, cols[i].scale)
+        info_num(mut out, 14, cols[i].length)
+        info_str(mut out, 16, "F_${cols[i].name}")
+        info_str(mut out, 17, "T")
+        info_str(mut out, 19, cols[i].name)
+        out.push(8)
+    }
+}
+
+/// Answers to allocating and preparing a statement.
+priv fn srv_prepared(mut out: Vec<u8>, kind: i32, columns: [TestColumn], params: [TestColumn]) {
+    srv_ok(mut out, 31, 0, [])
+    let info: Vec<u8> = []
+    info_num(mut info, 21, kind)
+    info_section(mut info, 4, columns, 0, columns.len())
+    info_section(mut info, 5, params, 0, params.len())
+    info.push(1)
+    srv_ok(mut out, 0, 0, info)
+}
+
+priv fn srv_end_of_rows(mut out: Vec<u8>) { out.push_bytes(ints([66, 100, 0])) }
+
+/// Whether `part` is somewhere in `sent`.
+priv fn sends(sent: [u8], part: [u8]) -> bool { std.bytes.find(sent, 0, sent.len(), part) < sent.len() }
+
+/// `CHAR` value filled with blanks to `len` bytes, and its null flag.
+priv fn wire_char(mut out: Vec<u8>, s: str, len: u64) {
+    out.push_str(s)
+    for _ in s.len()..len { out.push(' ') }
+    put_padding(mut out, len)
+    put_i32(mut out, 0)
+}
+
+/// `VARCHAR` value and its null flag.
+priv fn wire_varchar(mut out: Vec<u8>, data: [u8]) {
+    put_opaque(mut out, data)
+    put_i32(mut out, 0)
+}
+
+/// Integers, each followed by a null flag.
+priv fn wire_ints(mut out: Vec<u8>, xs: [i32]) {
+    for x in xs { out.push_bytes(ints([x, 0])) }
+}
+
+/// 64-bit value and its null flag.
+priv fn wire_long(mut out: Vec<u8>, v: u64) {
+    out.push_u64_be(v)
+    put_i32(mut out, 0)
+}
+
+test "query decodes every column type" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cols: Vec<TestColumn> = [
+            TestColumn { name: "C", kind: 453, sub_type: 4, length: 12 },
+            TestColumn { name: "V", kind: 449, sub_type: 4, length: 40 },
+            TestColumn { name: "O", kind: 448, sub_type: 1, length: 4 },
+            TestColumn { name: "S", kind: 500, length: 2 },
+            TestColumn { name: "I", kind: 497, length: 4 },
+            TestColumn { name: "N", kind: 581, sub_type: 1, scale: -2, length: 8 },
+            TestColumn { name: "F", kind: 482, length: 4 },
+            TestColumn { name: "D", kind: 480, length: 8 },
+            TestColumn { name: "DT", kind: 570, length: 4 },
+            TestColumn { name: "TM", kind: 560, length: 4 },
+            TestColumn { name: "TS", kind: 510, length: 8 },
+            TestColumn { name: "X", kind: 449, length: 3 },
+        ]
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_prepared(mut script, 1, cols, [])
+        srv_ok(mut script, 0, 0, [])
+
+        // First row: a value in every column.
+        script.push_bytes(ints([66, 0, 1]))
+        wire_char(mut script, "ab č", 12)
+        wire_varchar(mut script, std.bytes.of_str("šđž AB "))
+        wire_varchar(mut script, [0xff, 0x00, 0x41])
+        wire_ints(mut script, [-7, 2147483647])
+        wire_long(mut script, (-1234567i64).to_u64())
+        wire_ints(mut script, [1.5f32.to_bits().to_i32()])
+        wire_long(mut script, (-0.1f64).to_bits())
+        wire_ints(mut script, [51544, 863999999])
+        script.push_bytes(ints([40587, 36610000, 0]))
+        // Charset NONE may hold bytes that are not UTF-8.
+        wire_varchar(mut script, [0x9a, 0x41])
+
+        // Second row: all NULL, with the space for the values still on the wire.
+        script.push_bytes(ints([66, 0, 1]))
+        for words in [3u64, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 1] {
+            for _ in 0u64..words { put_i32(mut script, 0) }
+            put_i32(mut script, -1)
+        }
+        srv_end_of_rows(mut script)
+        for _ in 0u64..3 { srv_ok(mut script, 0, 0, []) }
+
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let res: QueryResult = conn.query("SELECT * FROM T", [])?
+        assert res.affected == 0
+        assert res.columns.len() == 12
+        assert res.columns[5] == Column {
+            name: "N", field: "F_N", relation: "T", sql_type: .BigInt, sub_type: 1, scale: -2, length: 8, nullable: true,
+        }
+        assert !res.columns[3].nullable
+        assert res.index_of("DT") == .Some(8)
+        assert res.index_of("dt") == .None
+
+        assert res.rows.len() == 2
+        let row: Row = res.rows[0].clone()
+        assert row.text(0)? == .Some("ab č")
+        assert row.text(1)? == .Some("šđž AB ")
+        assert row.bytes(2)? == .Some([0xff, 0x00, 0x41])
+        assert row.int(3)? == .Some(-7)
+        assert row.int(4)? == .Some(2147483647)
+        assert row.decimal(5)?.get()?.to_str() == "-12345.67"
+        assert row.double(6)? == .Some(1.5)
+        assert row.double(7)? == .Some(-0.1)
+        assert std.time.format_date(row.date(8)?.get()?) == "2000-01-01"
+        let t: std.time.TimeOfDay = row.time(9)?.get()?
+        assert t.hour == 23 && t.minute == 59 && t.second == 59 && t.nano == 999900000
+        let ts: std.time.DateTime = row.timestamp(10)?.get()?
+        assert std.time.format_date(ts.date) == "1970-01-01"
+        assert ts.time.hour == 1 && ts.time.minute == 1 && ts.time.second == 1
+        assert row.bytes(11)? == .Some([0x9a, 0x41])
+
+        for i in 0u64..12 { assert res.rows[1].is_null(i)? }
+        for i in [0u64, 12] {
+            let wrong: Option<Error> = try {
+                let _ = row.int(i)?
+                .None
+            } catch { err => .Some(err) }
+            assert wrong is .Some(.Codec(_))
+        }
+    }
+}
+
+test "outside of tx each statement is committed, or rolled back when it fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        // An UPDATE that changes three rows.
+        srv_ok(mut script, 21, 0, [])
+        srv_prepared(mut script, 3, [], [])
+        srv_ok(mut script, 0, 0, [])
+        srv_ok(mut script, 0, 0, [23, 29, 0, 13, 4, 0, 9, 0, 0, 0, 14, 4, 0, 0, 0, 0, 0, 15, 4, 0, 3, 0, 0, 0, 16, 4, 0, 0, 0, 0, 0, 1, 1])
+        for _ in 0u64..2 { srv_ok(mut script, 0, 0, []) }
+        // An INSERT that violates a unique key while running.
+        srv_ok(mut script, 22, 0, [])
+        srv_prepared(mut script, 2, [], [])
+        script.push_bytes(ints([9, 0, 0, 0, 0, 1, 335544665, 2]))
+        put_str(mut script, "PK_T")
+        put_i32(mut script, 2)
+        put_str(mut script, "T")
+        put_i32(mut script, 19)
+        put_str(mut script, "23000")
+        put_i32(mut script, 0)
+        for _ in 0u64..3 { srv_ok(mut script, 0, 0, []) }
+
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        assert conn.execute("UPDATE T SET A = 1", [])? == 3
+        let want: Vec<u8> = ints([29, 7])
+        put_opaque(mut want, [3, 9, 6, 15, 17])
+        want.push_bytes(ints([62, 7, 68, 21, 31, 3]))
+        put_str(mut want, "UPDATE T SET A = 1")
+        put_opaque(mut want, [21, 4, 7, 9, 11, 12, 13, 14, 16, 17, 19, 8, 5, 7, 9, 11, 12, 13, 14, 16, 17, 19, 8])
+        put_i32(mut want, 32000)
+        want.push_bytes(ints([63, 31, 21, 0, 0, 0]))
+        want.push_bytes(ints([70, 31, 0]))
+        put_opaque(mut want, [23, 1])
+        put_i32(mut want, 32000)
+        want.push_bytes(ints([67, 31, 2, 30, 21]))
+        assert srv_read(server)? == want
+
+        let got: Result<u64, Error> = try { .Ok(conn.execute("INSERT INTO T VALUES (1)", [])?) } catch { err => .Err(err) }
+        match got {
+            .Err(.Server(e)) => {
+                assert e.is_unique()
+                assert e.code() == 335544665
+                assert e.sql_state == "23000"
+                assert e.message == "primary or unique key \"PK_T\" on table \"T\" violated"
+            },
+            _ => assert false,
+        }
+        assert !conn.is_closed()
+        let sent: Vec<u8> = srv_read(server)?
+        assert sent[sent.len() - 20..] == ints([67, 31, 2, 31, 22])
+    }
+}
+
+test "parameters are encoded by their value" {
+    let blr: Vec<u8> = []
+    let data: Vec<u8> = []
+    let stamp: std.time.DateTime = std.time.DateTime {
+        date: std.time.date(2026, 12, 29)?,
+        time: std.time.TimeOfDay { hour: 13, minute: 5, second: 9, nano: 123456789 },
+    }
+    let values: Vec<Value> = [
+        .Null, .Int(-2), .Decimal(decimal.Decimal.parse_exact("-12.30")?), .Double(1.0), .Text("žaba"), .Bytes([1, 2, 3, 4]),
+        .Date(stamp.date), .Time(stamp.time), .Timestamp(stamp), .Blob(BlobId { raw: 0x100000002 }),
+    ]
+    for v in values { put_param(mut blr, mut data, v)? }
+    assert blr == [
+        14, 0, 0, 7, 0,
+        16, 0, 7, 0,
+        16, 254, 7, 0,
+        27, 7, 0,
+        14, 5, 0, 7, 0,
+        14, 4, 0, 7, 0,
+        12, 7, 0,
+        13, 7, 0,
+        35, 7, 0,
+        9, 0, 7, 0,
+    ]
+    let want: Vec<u8> = ints([-1, -1, -2, 0, -1, -1230, 0, 0x3ff00000, 0, 0])
+    want.push_bytes([0xc5, 0xbe, 'a', 'b', 'a', 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4])
+    want.push_bytes(ints([0, 61403, 0, 471091234, 0, 61403, 471091234, 0, 1, 2, 0]))
+    assert data == want
+}
+
+test "decimals beyond 64 bits travel as text" {
+    let blr: Vec<u8> = []
+    let data: Vec<u8> = []
+    put_param(mut blr, mut data, .Decimal(decimal.Decimal.parse_exact("9223372036854775808")?))?
+    assert blr[0] == 14
+    assert std.bytes.to_str(data[0..19])? == "9223372036854775808"
+}
+
+test "values that do not fit are refused before anything is sent" {
+    let blr: Vec<u8> = []
+    let data: Vec<u8> = []
+    let long: Option<Error> = try {
+        put_param(mut blr, mut data, .Text(std.text.repeat("x", 32766)))?
+        .None
+    } catch { err => .Some(err) }
+    assert long is .Some(.Codec(_))
+    let early: Option<Error> = try {
+        let _ = date_to_wire(std.time.date(0, 1, 1)?)?
+        .None
+    } catch {
+        std.Malformed { .. } => .None,
+        Error.Codec(s) => .Some(Error.Codec(s)),
+        err => .Some(err),
+    }
+    assert early is .Some(.Codec(_))
+}
+
+test "dates and times survive the round trip" {
+    for days in [-678575i32, -1, 0, 15078, 40586, 40587, 61403, 2973483] {
+        assert date_to_wire(date_from_wire(days)?)? == days
+    }
+    assert std.time.format_date(date_from_wire(0)?) == "1858-11-17"
+    assert std.time.format_date(date_from_wire(-678575)?) == "0001-01-01"
+    assert std.time.format_date(date_from_wire(2973483)?) == "9999-12-31"
+    for ticks in [0u32, 1, 9999, 10000, 471091234, 863999999] {
+        assert time_to_wire(time_from_wire(ticks)?) == ticks
+    }
+    let bad: Option<Error> = try {
+        let _ = time_from_wire(864000000)?
+        .None
+    } catch { err => .Some(err) }
+    assert bad is .Some(.Codec(_))
+}
+
+test "a RETURNING statement and a BLOB parameter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_prepared(mut script, 8, [TestColumn { name: "ID", kind: 496, length: 4 }], [
+            TestColumn { name: "", kind: 521, sub_type: 1, length: 8 },
+            TestColumn { name: "", kind: 32767 },
+        ])
+        // Creating, writing, and closing the BLOB.
+        srv_ok(mut script, 41, 0x0000008000000005, [])
+        for _ in 0u64..2 { srv_ok(mut script, 0, 0, []) }
+        script.push_bytes(ints([78, 1, 1001, 0]))
+        srv_ok(mut script, 0, 0, [])
+        srv_ok(mut script, 0, 0, [23, 8, 0, 14, 4, 0, 1, 0, 0, 0, 1, 1])
+        for _ in 0u64..3 { srv_ok(mut script, 0, 0, []) }
+
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let res: QueryResult = conn.query("INSERT ... RETURNING ID", [.Text("tekst"), .Int(1)])?
+        assert res.affected == 1
+        assert res.rows == [Row { values: [.Int(1001)] }]
+
+        let want: Vec<u8> = ints([57, 0, 21, 0, 0, 37, 41, 5])
+        put_str(mut want, "tekst")
+        want.push_bytes(ints([39, 41, 76, 31, 21]))
+        put_opaque(mut want, [5, 2, 4, 0, 4, 0, 9, 0, 7, 0, 14, 0, 0, 7, 0, 255, 76])
+        want.push_bytes(ints([0, 1, 0x80, 5, 0, 0]))
+        put_opaque(mut want, [5, 2, 4, 0, 2, 0, 8, 0, 7, 0, 255, 76])
+        put_i32(mut want, 0)
+        let sent: Vec<u8> = srv_read(server)?
+        assert sends(sent, want)
+    }
+}
+
+test "BLOB columns are loaded, or left as addresses" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for load in [true, false] {
+            let script: Vec<u8> = []
+            srv_ok(mut script, 21, 0, [])
+            srv_prepared(mut script, 1, [
+                TestColumn { name: "T", kind: 521, sub_type: 1, length: 8 },
+                TestColumn { name: "B", kind: 521, length: 8 },
+            ], [])
+            srv_ok(mut script, 0, 0, [])
+            script.push_bytes(ints([66, 0, 1, 128, 5, 0, 128, 6, 0]))
+            srv_end_of_rows(mut script)
+            srv_ok(mut script, 0, 0, [])
+            if load {
+                srv_ok(mut script, 41, 0, [])
+                srv_ok(mut script, 0, 0, [3, 0, 'a', 'b', 0xc5])
+                srv_ok(mut script, 2, 0, [1, 0, 0xa1, 0, 0])
+                srv_ok(mut script, 0, 0, [])
+                srv_ok(mut script, 42, 0, [])
+                srv_ok(mut script, 2, 0, [2, 0, 0, 255])
+                srv_ok(mut script, 0, 0, [])
+            }
+            for _ in 0u64..2 { srv_ok(mut script, 0, 0, []) }
+            let cfg: Config = test_config()
+            cfg.load_blobs = load
+            let (conn, server): (Conn, std.os.Fd) = open_scripted(cfg, script)?
+            defer std.sys.Net.close_quiet(move server)
+            defer conn.close()
+            let res: QueryResult = conn.query("SELECT T, B FROM T", [])?
+            if load {
+                assert res.rows[0].values == [.Text("abš"), .Bytes([0, 255])]
+            } else {
+                assert res.rows[0].blob(0)? == .Some(BlobId { raw: 128 << 32 | 5 })
+            }
+            let outside: Option<Error> = try {
+                let _ = conn.read_blob(BlobId { raw: 1 })?
+                .None
+            } catch { err => .Some(err) }
+            assert outside is .Some(.Unsupported(_))
+        }
+    }
+}
+
+test "long text is cut between characters" {
+    let text: Vec<u8> = Vec.with_capacity(70000)
+    text.push('x')
+    while text.len() < 64000 { text.push_bytes([0xc5, 0xa1]) }
+    let end: u64 = segment_end(text, 0)
+    assert end == 31999
+    assert std.bytes.is_valid_utf8(text[0..end])
+    assert segment_end(text, end) == end + 32000
+    let raw: Vec<u8> = std.Vec.zeroed_u8(40000)
+    assert segment_end(raw, 0) == 32000
+    assert segment_end(raw, 32000) == 40000
+}
+
+test "a column description that does not fit into one answer is completed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cols: Vec<TestColumn> = [
+            TestColumn { name: "A", kind: 496, length: 4 },
+            TestColumn { name: "B", kind: 496, length: 4 },
+            TestColumn { name: "C", kind: 496, length: 4 },
+        ]
+        let params: Vec<TestColumn> = [TestColumn { name: "", kind: 496, length: 4 }]
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_ok(mut script, 31, 0, [])
+        // Cut in the middle of the second column.
+        let first: Vec<u8> = []
+        info_num(mut first, 21, 1)
+        info_section(mut first, 4, cols, 0, 1)
+        info_num(mut first, 9, 2)
+        info_num(mut first, 11, 496)
+        first.push(2)
+        srv_ok(mut script, 0, 0, first)
+        let second: Vec<u8> = []
+        info_section(mut second, 4, cols, 1, 3)
+        second.push(1)
+        srv_ok(mut script, 0, 0, second)
+        let third: Vec<u8> = []
+        info_section(mut third, 5, params, 0, 1)
+        third.push(1)
+        srv_ok(mut script, 0, 0, third)
+        srv_ok(mut script, 0, 0, [])
+        script.push_bytes(ints([66, 0, 1, 1, 0, 2, 0, 3, 0]))
+        srv_end_of_rows(mut script)
+        for _ in 0u64..3 { srv_ok(mut script, 0, 0, []) }
+
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let res: QueryResult = conn.query("SELECT A, B, C FROM T WHERE A = ?", [.Int(1)])?
+        assert res.columns.len() == 3
+        assert res.columns[1].name == "B"
+        assert res.rows == [Row { values: [.Int(1), .Int(2), .Int(3)] }]
+        let sent: Vec<u8> = srv_read(server)?
+        assert sends(sent, [20, 2, 2, 0, 4, 7])
+        assert sends(sent, [20, 2, 1, 0, 5, 7])
+    }
+}
+
+test "a bad value does not disturb the rows behind it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        srv_ok(mut script, 21, 0, [])
+        srv_prepared(mut script, 1, [TestColumn { name: "T", kind: 560, length: 4 }], [])
+        srv_ok(mut script, 0, 0, [])
+        script.push_bytes(ints([66, 0, 1, 864000000, 0]))
+        script.push_bytes(ints([66, 0, 1, 1, 0]))
+        srv_end_of_rows(mut script)
+        for _ in 0u64..3 { srv_ok(mut script, 0, 0, []) }
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let got: Result<QueryResult, Error> = try { .Ok(conn.query("SELECT T FROM T", [])?) } catch { err => .Err(err) }
+        assert got is .Err(.Codec(_))
+        assert !conn.is_closed()
+    }
+}
+
+test "transaction statements and wrong parameter counts are refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let script: Vec<u8> = []
+        for kind in [10i32, 1] {
+            srv_ok(mut script, 21, 0, [])
+            srv_prepared(mut script, kind, [], [])
+            for _ in 0u64..2 { srv_ok(mut script, 0, 0, []) }
+        }
+        // A statement that is too long: only its transaction is started and rolled back.
+        srv_ok(mut script, 23, 0, [])
+        for _ in 0u64..2 { srv_ok(mut script, 0, 0, []) }
+        let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), script)?
+        defer std.sys.Net.close_quiet(move server)
+        defer conn.close()
+        let first: Result<u64, Error> = try { .Ok(conn.execute("COMMIT", [])?) } catch { err => .Err(err) }
+        assert first is .Err(.Unsupported(_))
+        let second: Result<u64, Error> = try { .Ok(conn.execute("SELECT 1 FROM T", [.Null])?) } catch { err => .Err(err) }
+        assert second == .Err(.Codec("statement has 0 parameters, got 1 values"))
+        let third: Result<u64, Error> = try { .Ok(conn.execute(std.text.repeat("x", 65536), [])?) } catch { err => .Err(err) }
+        assert third is .Err(.Codec(_))
+        assert !conn.is_closed()
+    }
+}
+
+test "error texts are filled from the server arguments" {
+    let items: Vec<ErrorItem> = [
+        ErrorItem { code: 335544569 },
+        ErrorItem { code: 335544436, args: ["-206"] },
+        ErrorItem { code: 335544578 },
+        ErrorItem { code: 335544382, args: ["FOO"] },
+        ErrorItem { code: 336397208, args: ["1", "8"] },
+        ErrorItem { code: 335544999 },
+    ]
+    assert describe_items(items) == "SQL error; SQL code -206; unknown column; FOO; Firebird error 336397208 (1, 8); Firebird error 335544999"
+    assert expand_template("@2 @1 @9 a@b @", ["x", "y"]) == "y x  a@b @"
+}

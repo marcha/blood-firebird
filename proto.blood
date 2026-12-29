@@ -1,0 +1,157 @@
+/// Numeric constants of the Firebird remote protocol, version 10 to 12.
+namespace firebird
+
+// Packet operations.
+priv const OP_CONNECT: i32 = 1
+priv const OP_ACCEPT: i32 = 3
+priv const OP_REJECT: i32 = 4
+priv const OP_DISCONNECT: i32 = 6
+priv const OP_RESPONSE: i32 = 9
+priv const OP_ATTACH: i32 = 19
+priv const OP_DETACH: i32 = 21
+priv const OP_TRANSACTION: i32 = 29
+priv const OP_COMMIT: i32 = 30
+priv const OP_ROLLBACK: i32 = 31
+priv const OP_GET_SEGMENT: i32 = 36
+priv const OP_PUT_SEGMENT: i32 = 37
+priv const OP_CLOSE_BLOB: i32 = 39
+priv const OP_OPEN_BLOB2: i32 = 56
+priv const OP_CREATE_BLOB2: i32 = 57
+priv const OP_ALLOCATE_STATEMENT: i32 = 62
+priv const OP_EXECUTE: i32 = 63
+priv const OP_FETCH: i32 = 65
+priv const OP_FETCH_RESPONSE: i32 = 66
+priv const OP_FREE_STATEMENT: i32 = 67
+priv const OP_PREPARE_STATEMENT: i32 = 68
+priv const OP_INFO_SQL: i32 = 70
+priv const OP_DUMMY: i32 = 71
+priv const OP_EXECUTE2: i32 = 76
+priv const OP_SQL_RESPONSE: i32 = 78
+
+priv const CONNECT_VERSION: i32 = 3
+priv const ARCH_GENERIC: i32 = 1
+priv const ACCEPT_TYPE_MASK: i32 = 0xff
+
+// Highest packet delivery type offered to the server. Type 5 ("lazy send") would let the server
+// postpone some answers; staying at 3 keeps one answer for every request.
+priv const PTYPE_BATCH_SEND: i32 = 3
+
+// Tags of the user identification block inside `OP_CONNECT`.
+priv const CNCT_USER: u8 = 1
+priv const CNCT_HOST: u8 = 4
+priv const CNCT_USER_VERIFICATION: u8 = 6
+
+// Database parameter block.
+priv const DPB_VERSION1: u8 = 1
+priv const DPB_USER_NAME: u8 = 28
+priv const DPB_PASSWORD: u8 = 29
+priv const DPB_LC_CTYPE: u8 = 48
+priv const DPB_SQL_ROLE_NAME: u8 = 60
+priv const DPB_SQL_DIALECT: u8 = 63
+priv const DPB_PROCESS_NAME: u8 = 74
+priv const DPB_UTF8_FILENAME: u8 = 77
+
+// Transaction parameter block.
+priv const TPB_VERSION3: u8 = 3
+priv const TPB_CONSISTENCY: u8 = 1
+priv const TPB_CONCURRENCY: u8 = 2
+priv const TPB_WAIT: u8 = 6
+priv const TPB_NOWAIT: u8 = 7
+priv const TPB_READ: u8 = 8
+priv const TPB_WRITE: u8 = 9
+priv const TPB_READ_COMMITTED: u8 = 15
+priv const TPB_REC_VERSION: u8 = 17
+priv const TPB_NO_REC_VERSION: u8 = 18
+priv const TPB_LOCK_TIMEOUT: u8 = 21
+
+// Statement information items.
+priv const INFO_END: u8 = 1
+priv const INFO_TRUNCATED: u8 = 2
+priv const INFO_ERROR: u8 = 3
+priv const INFO_SQL_SELECT: u8 = 4
+priv const INFO_SQL_BIND: u8 = 5
+priv const INFO_SQL_DESCRIBE_VARS: u8 = 7
+priv const INFO_SQL_DESCRIBE_END: u8 = 8
+priv const INFO_SQL_SQLDA_SEQ: u8 = 9
+priv const INFO_SQL_TYPE: u8 = 11
+priv const INFO_SQL_SUB_TYPE: u8 = 12
+priv const INFO_SQL_SCALE: u8 = 13
+priv const INFO_SQL_LENGTH: u8 = 14
+priv const INFO_SQL_FIELD: u8 = 16
+priv const INFO_SQL_RELATION: u8 = 17
+priv const INFO_SQL_ALIAS: u8 = 19
+priv const INFO_SQL_SQLDA_START: u8 = 20
+priv const INFO_SQL_STMT_TYPE: u8 = 21
+priv const INFO_SQL_RECORDS: u8 = 23
+priv const INFO_REQ_INSERT_COUNT: u8 = 14
+priv const INFO_REQ_UPDATE_COUNT: u8 = 15
+priv const INFO_REQ_DELETE_COUNT: u8 = 16
+
+// Statement types.
+priv const STMT_SELECT: i32 = 1
+priv const STMT_INSERT: i32 = 2
+priv const STMT_UPDATE: i32 = 3
+priv const STMT_DELETE: i32 = 4
+priv const STMT_EXEC_PROCEDURE: i32 = 8
+priv const STMT_START_TRANS: i32 = 9
+priv const STMT_COMMIT: i32 = 10
+priv const STMT_ROLLBACK: i32 = 11
+priv const STMT_SELECT_FOR_UPD: i32 = 12
+
+priv const DSQL_DROP: i32 = 2
+priv const SQL_DIALECT: i32 = 3
+
+// Column types as described by the server, without the "nullable" bit.
+priv const SQL_VARYING: i32 = 448
+priv const SQL_TEXT: i32 = 452
+priv const SQL_DOUBLE: i32 = 480
+priv const SQL_FLOAT: i32 = 482
+priv const SQL_LONG: i32 = 496
+priv const SQL_SHORT: i32 = 500
+priv const SQL_TIMESTAMP: i32 = 510
+priv const SQL_BLOB: i32 = 520
+priv const SQL_D_FLOAT: i32 = 530
+priv const SQL_ARRAY: i32 = 540
+priv const SQL_QUAD: i32 = 550
+priv const SQL_TIME: i32 = 560
+priv const SQL_DATE: i32 = 570
+priv const SQL_INT64: i32 = 580
+priv const SQL_NULL: i32 = 32766
+
+// Binary language representation used to describe message buffers.
+priv const BLR_VERSION5: u8 = 5
+priv const BLR_BEGIN: u8 = 2
+priv const BLR_MESSAGE: u8 = 4
+priv const BLR_SHORT: u8 = 7
+priv const BLR_LONG: u8 = 8
+priv const BLR_QUAD: u8 = 9
+priv const BLR_FLOAT: u8 = 10
+priv const BLR_DATE: u8 = 12
+priv const BLR_TIME: u8 = 13
+priv const BLR_TEXT: u8 = 14
+priv const BLR_INT64: u8 = 16
+priv const BLR_DOUBLE: u8 = 27
+priv const BLR_TIMESTAMP: u8 = 35
+priv const BLR_VARYING: u8 = 37
+priv const BLR_END: u8 = 255
+priv const BLR_EOC: u8 = 76
+
+// Status vector arguments.
+priv const ARG_END: i32 = 0
+priv const ARG_GDS: i32 = 1
+priv const ARG_STRING: i32 = 2
+priv const ARG_CSTRING: i32 = 3
+priv const ARG_NUMBER: i32 = 4
+priv const ARG_INTERPRETED: i32 = 5
+priv const ARG_WARNING: i32 = 18
+priv const ARG_SQL_STATE: i32 = 19
+
+// Character set number of `CHARACTER SET OCTETS`.
+priv const CHARSET_OCTETS: i32 = 1
+
+/// Days from 1858-11-17 (Firebird day zero) to 1970-01-01.
+priv const UNIX_EPOCH_DAY: i64 = 40587
+
+/// Firebird stores times in units of 1/10000 of a second.
+priv const TICKS_PER_SECOND: u32 = 10000
+priv const TICKS_PER_DAY: u32 = 864000000

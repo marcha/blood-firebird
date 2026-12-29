@@ -1,0 +1,98 @@
+/// Reading and writing BLOB contents.
+namespace firebird
+
+priv const SEGMENT_SIZE: u64 = 32000
+
+/// Reads a whole BLOB. `id` is valid only in the transaction whose query returned it, so this has
+/// to run inside the same `Conn.tx`.
+pub fn Conn.read_blob(mut c: Conn, id: BlobId) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let tx: i32 = c.tx ?? fail Error.Unsupported("read_blob works only inside of Conn.tx")
+    blob_read(mut c.wire, tx, id)?
+}
+
+/// Stores `data` as a new BLOB. The result can be used as `Value.Blob` in the same transaction;
+/// the server discards a BLOB that no record refers to. For most uses it is enough to pass
+/// `Value.Text` or `Value.Bytes` for a BLOB parameter.
+pub fn Conn.write_blob(mut c: Conn, data: [u8]) -> BlobId needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let tx: i32 = c.tx ?? fail Error.Unsupported("write_blob works only inside of Conn.tx")
+    blob_write(mut c.wire, tx, data)?
+}
+
+priv fn blob_read(mut w: Wire, tx: i32, id: BlobId) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_OPEN_BLOB2)
+    put_i32(mut w.tx, 0)
+    put_i32(mut w.tx, tx)
+    w.tx.push_u64_be(id.raw.to_u64())
+    flush(mut w)?
+    let blob: i32 = take_response(mut w)?.handle
+
+    let out: Vec<u8> = []
+    while true {
+        begin(mut w, OP_GET_SEGMENT)
+        put_i32(mut w.tx, blob)
+        put_i32(mut w.tx, SEGMENT_SIZE.to_i32())
+        put_i32(mut w.tx, 0)
+        flush(mut w)?
+        let res: Response = take_response(mut w)?
+        append_segments(mut w, mut out, res.data)?
+        // 0 = more segments, 1 = the last segment is incomplete, 2 = end of the BLOB.
+        if res.handle == 2 { break }
+    }
+    close_blob(mut w, blob)?
+    out
+}
+
+/// Each segment is a two-byte little-endian length and its data.
+priv fn append_segments(mut w: Wire, mut out: Vec<u8>, data: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        if at + 2 > data.len() { fail protocol_error(mut w, "truncated BLOB segment") }
+        let len: u64 = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2
+        if at + len > data.len() { fail protocol_error(mut w, "truncated BLOB segment") }
+        out.push_bytes(data[at..at + len])
+        at += len
+    }
+}
+
+priv fn blob_write(mut w: Wire, tx: i32, data: [u8]) -> BlobId needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_CREATE_BLOB2)
+    put_i32(mut w.tx, 0)
+    put_i32(mut w.tx, tx)
+    w.tx.push_u64_be(0)
+    flush(mut w)?
+    let created: Response = take_response(mut w)?
+
+    let at: u64 = 0
+    while at < data.len() {
+        let end: u64 = segment_end(data, at)
+        let len: u64 = end - at
+        begin(mut w, OP_PUT_SEGMENT)
+        put_i32(mut w.tx, created.handle)
+        put_i32(mut w.tx, len.to_i32())
+        put_opaque(mut w.tx, data[at..end])
+        flush(mut w)?
+        let _ = take_response(mut w)?
+        at = end
+    }
+    close_blob(mut w, created.handle)?
+    BlobId { raw: created.id }
+}
+
+/// End of the segment that starts at `at`. Does not cut a UTF-8 character in two, because the
+/// server converts text segment by segment.
+priv fn segment_end(data: [u8], at: u64) -> u64 {
+    let end: u64 = at + SEGMENT_SIZE
+    if end >= data.len() { return data.len() }
+    let back: u64 = 0
+    while back < 3 && data[end - back] & 0xc0 == 0x80 { back += 1 }
+    // Four continuation bytes in a row are not UTF-8, so any cut will do.
+    if data[end - back] & 0xc0 == 0x80 { end } else { end - back }
+}
+
+priv fn close_blob(mut w: Wire, blob: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin(mut w, OP_CLOSE_BLOB)
+    put_i32(mut w.tx, blob)
+    flush(mut w)?
+    let _ = take_response(mut w)?
+}

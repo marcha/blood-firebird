@@ -1,0 +1,2 @@
+/// The driver at the root, and programs that use it.
+Workspace { members: [".", "examples/*"] }
