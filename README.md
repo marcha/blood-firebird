@@ -16,10 +16,8 @@ Developed with Blood 0.0.26.
 
 ## Install
 
-There is no release tag yet, so pin a commit:
-
 ```sh
-blood pkg add github:marcha/blood-firebird@FULL_COMMIT_SHA --name firebird --caps .Clock,.Net
+blood pkg add github:marcha/blood-firebird@v0.1.0 --name firebird --caps .Clock,.Net
 ```
 
 ## Use
