@@ -5,8 +5,9 @@ C code and no `fbclient` library.
 
 > [!WARNING]
 > **Not for production.** Blood is an early pre-alpha language, and this package is new.
-> Its tests run against a simulated server. It has **not been checked against a live Firebird
-> server yet**; [`live_check`](#checking-against-your-server) does that.
+> Reading, transactions and errors were checked against one live server, Firebird 2.5.9, with
+> [`live_check`](#checking-against-your-server). Statements that change data and sending BLOBs were
+> tested only against a simulated server.
 >
 > Firebird 2.5 has no encrypted login or traffic: the password and all data cross the network in
 > plain text. Use it on a network you trust, or through a tunnel.
@@ -50,8 +51,9 @@ fn raise_salaries(password: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sy
 - Outside of `Conn.tx`, every statement runs in its own transaction, which is committed when the
   statement succeeds and rolled back when it fails.
 - `Config.tx` and `Conn.tx_with` set isolation, read-only mode, and what to do about locks.
-- `Error.Server` holds the server's codes, SQL code and SQLSTATE, with helpers such as `is_unique`,
-  `is_foreign_key` and `is_lock_conflict`.
+- `Error.Server` holds the server's error codes, with helpers such as `is_unique`,
+  `is_foreign_key` and `is_lock_conflict`. Firebird 2.5 sends an SQL code only for errors found
+  while preparing a statement, and no SQLSTATE.
 - After a network or protocol failure or a timeout, `Conn.is_closed` is true and the connection
   cannot be used again.
 
@@ -75,6 +77,8 @@ fn raise_salaries(password: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sy
   as `Bytes`.
 - BLOB contents are loaded with the rows. With `load_blobs: false` you get `Value.Blob` addresses,
   to be read with `Conn.read_blob` inside the same `Conn.tx`.
+- Every BLOB costs a few round trips of its own, so many rows with BLOBs are slow to load over a
+  slow network. Leave the BLOB columns out of the query, or set `load_blobs: false`.
 - `Text` and `Bytes` can be passed for a BLOB parameter. For other parameters they are limited to
   32765 bytes.
 

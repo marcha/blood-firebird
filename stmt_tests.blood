@@ -477,8 +477,9 @@ test "error texts are filled from the server arguments" {
         ErrorItem { code: 335544578 },
         ErrorItem { code: 335544382, args: ["FOO"] },
         ErrorItem { code: 336397208, args: ["1", "8"] },
+        ErrorItem { code: 335544998, args: ["1", "8"] },
         ErrorItem { code: 335544999 },
     ]
-    assert describe_items(items) == "SQL error; SQL code -206; unknown column; FOO; Firebird error 336397208 (1, 8); Firebird error 335544999"
+    assert describe_items(items) == "SQL error; SQL code -206; unknown column; FOO; at line 1, column 8; Firebird error 335544998 (1, 8); Firebird error 335544999"
     assert expand_template("@2 @1 @9 a@b @", ["x", "y"]) == "y x  a@b @"
 }

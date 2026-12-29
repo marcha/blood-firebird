@@ -23,12 +23,14 @@ priv const GDS_TABLE_UNKNOWN: i32 = 335544580
 priv const GDS_PROCEDURE_UNKNOWN: i32 = 335544581
 priv const GDS_TOKEN_UNKNOWN: i32 = 335544634
 priv const GDS_UNIQUE_KEY: i32 = 335544665
+priv const GDS_INTEGER_ZERO_DIVIDE: i32 = 335544778
 priv const GDS_CANCELLED: i32 = 335544794
 priv const GDS_STACK_TRACE: i32 = 335544842
 priv const GDS_COMMAND_END: i32 = 335544851
 priv const GDS_SHUTDOWN: i32 = 335544856
 priv const GDS_CONCURRENT_TRANS: i32 = 335544878
 priv const GDS_TRUNCATION: i32 = 335544914
+priv const GDS_DSQL_POSITION: i32 = 336397208
 
 /// One entry of a Firebird status vector: a numeric code and the arguments the server sent for it.
 @derive(Eq, Show)
@@ -44,7 +46,10 @@ pub struct ErrorItem {
 @derive(Eq, Show)
 pub struct ServerError {
     pub items: Vec<ErrorItem> = [],
+    /// `0` when the server did not send one. Firebird 2.5 sends it for errors found while preparing
+    /// a statement, but not for most errors while running it; `code` and `has` always work.
     pub sql_code: i32 = 0,
+    /// Empty when the server did not send one.
     pub sql_state: str = "",
     pub message: str = "",
 }
@@ -130,12 +135,14 @@ priv fn describe_code(code: i32) -> str {
         GDS_PROCEDURE_UNKNOWN => "unknown procedure",
         GDS_TOKEN_UNKNOWN => "unexpected token at line @1, column @2",
         GDS_UNIQUE_KEY => "primary or unique key \"@1\" on table \"@2\" violated",
+        GDS_INTEGER_ZERO_DIVIDE => "integer division by zero",
         GDS_CANCELLED => "operation cancelled",
         GDS_STACK_TRACE => "@1",
         GDS_COMMAND_END => "unexpected end of statement at line @1, column @2",
         GDS_SHUTDOWN => "server closed the attachment",
         GDS_CONCURRENT_TRANS => "conflicting transaction @1",
         GDS_TRUNCATION => "string too long",
+        GDS_DSQL_POSITION => "at line @1, column @2",
         _ => "",
     }
 }

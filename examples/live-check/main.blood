@@ -95,6 +95,10 @@ fn check_types(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys
     same(mut r, mut c, "CHAR(20) CHARACTER SET WIN1250", .Text(text.clone()))
     same(mut r, mut c, "CHAR(20) CHARACTER SET UTF8", .Text(text))
     same(mut r, mut c, "VARCHAR(10) CHARACTER SET OCTETS", .Bytes([0, 0x9a, 0xff, 0x41]))
+    // Charset NONE is not converted; bytes that are not UTF-8 stay bytes.
+    let none = "SELECT CAST(CAST(? AS VARCHAR(5) CHARACTER SET OCTETS) AS VARCHAR(5) CHARACTER SET NONE) FROM RDB$$DATABASE"
+    expect(mut r, mut c, "charset NONE, not UTF-8", none, [.Bytes([0x9a, 0x41])], .Bytes([0x9a, 0x41]))
+    expect(mut r, mut c, "charset NONE, UTF-8", none, [.Bytes([0xc5, 0xa1])], .Text("š"))
     same(mut r, mut c, "VARCHAR(8000) CHARACTER SET UTF8", .Text(std.text.repeat("š", 8000)))
     for t in ["SMALLINT", "BIGINT", "NUMERIC(15, 2)", "DOUBLE PRECISION", "DATE", "TIME", "TIMESTAMP", "CHAR(5)", "VARCHAR(5)"] {
         same(mut r, mut c, t, .Null)
@@ -121,9 +125,10 @@ fn check_results(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.s
     let wide = c.query("SELECT FIRST 1 ${std.text.join(names, ", ")} FROM ${std.text.join(tables, ", ")}", [])?
     let per_table = scalar(mut c, "SELECT COUNT(*) FROM RDB$$RELATION_FIELDS WHERE RDB$$RELATION_NAME = ?", [.Text("RDB$$RELATION_FIELDS")])?
     r.add("wide row", firebird.Value.Int((wide.columns.len() / 20).to_i64()) == per_table && wide.columns.len() % 20 == 0, "${wide.columns.len()} columns, $per_table per table")
-    let regular = true
-    for i in 20u64..wide.columns.len() { regular = regular && wide.columns[i] == wide.columns[i - 20] }
-    r.add("wide row description", regular, "columns of the same table differ")
+    let width = wide.columns.len() / 20
+    let odd = [i for i in width..wide.columns.len() if wide.columns[i] != wide.columns[i - width]]
+    let detail = if odd.len() == 0 { "" } else { "${odd.len()} differ, first ${wide.columns[odd[0]]} and ${wide.columns[odd[0] - width]}" }
+    r.add("wide row description", odd.len() == 0, detail)
 
     // The server's own character count of the longest BLOB texts.
     let texts = c.query("SELECT FIRST 5 RDB$$TRIGGER_SOURCE, CHAR_LENGTH(RDB$$TRIGGER_SOURCE) FROM RDB$$TRIGGERS WHERE RDB$$TRIGGER_SOURCE IS NOT NULL ORDER BY 2 DESC", [])?
@@ -161,20 +166,21 @@ fn check_session(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.s
 }
 
 fn check_errors(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    // Firebird error code, and the SQL code, which the server sends only while preparing.
     let cases = [
-        ("SELECT * FROM NO_SUCH_TABLE", -204i32),
-        ("SELECT NO_SUCH_COLUMN FROM RDB$$DATABASE", -206),
-        ("SELEKT 1", -104),
-        ("SELECT CAST('abc' AS INTEGER) FROM RDB$$DATABASE", -413),
-        ("SELECT 1 / 0 FROM RDB$$DATABASE", -802),
+        ("SELECT * FROM NO_SUCH_TABLE", 335544580i32, -204i32),
+        ("SELECT NO_SUCH_COLUMN FROM RDB$$DATABASE", 335544578, -206),
+        ("SELEKT 1", 335544634, -104),
+        ("SELECT CAST('abc' AS INTEGER) FROM RDB$$DATABASE", 335544334, 0),
+        ("SELECT 1 / 0 FROM RDB$$DATABASE", 335544778, 0),
     ]
-    for (sql, want) in cases {
+    for (sql, code, sql_code) in cases {
         try {
             let got = scalar(mut c, sql, [])?
             r.add(sql, false, "got $got instead of an error")
         } catch {
             firebird.Error.Server(e) => {
-                r.add("$sql -> ${e.message}", e.sql_code == want, "SQL code ${e.sql_code}, want $want")
+                r.add("$sql -> ${e.message} [${e.sql_state}]", e.has(code) && (e.sql_code == sql_code || sql_code == 0), "$e")
             },
             e => r.add(sql, false, "$e"),
         }
