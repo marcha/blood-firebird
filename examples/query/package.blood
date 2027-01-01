@@ -2,8 +2,8 @@
 Package {
     name: "query"
     entry: "query.main"
-    caps: [.Clock, .Env, .Net, .Stdio]
+    caps: [.Clock, .Random, .Env, .Net, .Stdio]
     deps: [
-        Dep { name: "firebird", source: .Path { path: "../.." }, caps: [.Clock, .Net] }
+        Dep { name: "firebird", source: .Path { path: "../.." }, caps: [.Clock, .Random, .Net] }
     ]
 }

@@ -1,6 +1,18 @@
 /// Connection settings and transaction options.
 namespace firebird
 
+/// Authentication is explicit: a modern connection never falls back to a legacy password.
+@derive(Copy, Eq, Show)
+pub enum Auth {
+    /// Firebird 3.0.4+, 4 and 5. Requires an encrypted connection.
+    Srp256,
+    /// Firebird 3 servers configured with Srp (including the default 3.x configuration).
+    /// Requires an encrypted connection; never selected automatically.
+    Srp,
+    /// Firebird 2.5 only: the password and traffic are unencrypted.
+    Legacy,
+}
+
 /// Where and how to connect.
 @derive(Eq)
 pub struct Config {
@@ -10,7 +22,8 @@ pub struct Config {
     /// Database path or alias, as the server knows it.
     pub database: str = "",
     pub user: str = "SYSDBA",
-    /// Sent to the server unencrypted: Firebird 2.5 has no encrypted login or traffic.
+    pub auth: Auth = .Srp256,
+    /// Only `Auth.Legacy` sends this directly to the server.
     pub password: str = "",
     /// SQL role, or empty for none.
     pub role: str = "",
@@ -31,9 +44,9 @@ pub struct Config {
 /// What a transaction sees of the work of other transactions.
 @derive(Copy, Eq, Show)
 pub enum Isolation {
-    /// Sees changes as soon as other transactions commit them.
+    /// RECORD VERSION. Firebird 4+ may promote this to READ CONSISTENCY by server configuration.
     ReadCommitted,
-    /// As `ReadCommitted`, but a record with an uncommitted change counts as locked.
+    /// NO RECORD VERSION. Firebird 4+ may promote this to READ CONSISTENCY too.
     ReadCommittedNoVersion,
     /// Sees the database as it was when the transaction started.
     Snapshot,
@@ -65,6 +78,9 @@ priv fn check_config(cfg: Config) fails { Error } {
     if cfg.port == 0 { fail Error.Config("port is 0") }
     if cfg.database == "" { fail Error.Config("database is empty") }
     if cfg.user == "" { fail Error.Config("user is empty") }
+    if cfg.user.contains("\0") || cfg.password.contains("\0") || cfg.database.contains("\0") || cfg.role.contains("\0") || cfg.process_name.contains("\0") {
+        fail Error.Config("NUL byte in connection settings")
+    }
     // One length byte per item in the parameter block.
     if cfg.user.len() > 255 { fail Error.Config("user is longer than 255 bytes") }
     if cfg.password.len() > 255 { fail Error.Config("password is longer than 255 bytes") }

@@ -53,11 +53,11 @@ priv fn srv_fail(mut out: Vec<u8>, code: i32, arg: str) {
 }
 
 priv fn test_config() -> Config {
-    Config { host: "127.0.0.1", database: "test.fdb", user: "TESTER", password: "secret" }
+    Config { auth: .Legacy, host: "127.0.0.1", database: "test.fdb", user: "TESTER", password: "secret" }
 }
 
 /// Connects over an in-memory socket to a server that has already sent `script` after the login.
-priv fn open_scripted(cfg: Config, script: [u8]) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+priv fn open_scripted(cfg: Config, script: [u8]) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
     let reply: Vec<u8> = []
     srv_accept(mut reply)
@@ -88,7 +88,7 @@ priv fn ints(xs: [i32]) -> Vec<u8> {
 }
 
 test "login sends the documented packets and close detaches" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
         defer std.sys.Net.close_quiet(move server)
         let reply: Vec<u8> = []
@@ -132,7 +132,7 @@ test "login sends the documented packets and close detaches" {
 }
 
 test "a refused login reports the server error and closes the socket" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server): (std.os.Fd, std.os.Fd) = sim_pair()?
         let reply: Vec<u8> = []
         srv_accept(mut reply)
@@ -157,7 +157,7 @@ test "a refused login reports the server error and closes the socket" {
 }
 
 test "servers without a common protocol and broken streams are reported" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let cases: [([i32; 4], str); 4] = [
             ([4, 0, 0, 0], "Unsupported"),
             ([3, -32755, 1, 3], "Protocol"),
@@ -211,7 +211,7 @@ test "transaction options become a parameter block" {
 }
 
 test "tx commits on success and rolls back on failure" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         srv_ok(mut script, 21, 0, [])
         srv_ok(mut script, 0, 0, [])
@@ -243,7 +243,7 @@ test "tx commits on success and rolls back on failure" {
 }
 
 test "a failed commit is rolled back" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         srv_ok(mut script, 21, 0, [])
         srv_fail(mut script, 335544336, "")
@@ -267,7 +267,7 @@ test "a failed commit is rolled back" {
 }
 
 test "a silent server runs into the timeout and the connection is closed" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let cfg: Config = test_config()
         cfg.io_timeout_ms = 2000
         let (conn, server): (Conn, std.os.Fd) = open_scripted(cfg, [])?
@@ -288,7 +288,7 @@ test "a silent server runs into the timeout and the connection is closed" {
 }
 
 test "a dropped connection is an error" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (conn, server): (Conn, std.os.Fd) = open_scripted(test_config(), [])?
         defer conn.close()
         std.sys.Net.close_quiet(move server)

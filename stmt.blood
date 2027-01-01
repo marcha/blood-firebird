@@ -88,8 +88,21 @@ priv fn run_stmt(mut w: Wire, tx: i32, stmt: i32, sql: str, params: [Value]) -> 
     let blr: Vec<u8> = []
     let data: Vec<u8> = []
     put_blr_header(mut blr, params.len())
+    if w.protocol >= 13 {
+        let nulls: Vec<u8> = Vec.filled((params.len() + 7) / 8, 0)
+        for i in 0u64..params.len() {
+            if params[i] is .Null { nulls[i / 8] = nulls[i / 8] | (1u8 << (i % 8).to_u8()) }
+        }
+        data.push_bytes(nulls)
+        put_padding(mut data, nulls.len())
+    }
     for i in 0u64..params.len() {
+        let start = data.len()
         put_bound_param(mut w, tx, mut blr, mut data, params[i], plan.params[i])?
+        if w.protocol >= 13 {
+            // BLR keeps null indicators; protocol 13 replaces them on the wire with a bitmap.
+            data.truncate(if params[i] is .Null { start } else { data.len() - 4 })
+        }
     }
     put_blr_footer(mut blr)
 
@@ -112,6 +125,8 @@ priv fn run_stmt(mut w: Wire, tx: i32, stmt: i32, sql: str, params: [Value]) -> 
         put_opaque(mut w.tx, row_blr)
         put_i32(mut w.tx, 0)
     }
+    if w.protocol >= 16 { put_i32(mut w.tx, 0) } // connection statement timeout
+    if w.protocol >= 18 { put_i32(mut w.tx, 0) } // forward-only cursor
     flush(mut w)?
 
     let rows: Vec<Row> = []
@@ -125,6 +140,7 @@ priv fn run_stmt(mut w: Wire, tx: i32, stmt: i32, sql: str, params: [Value]) -> 
     }
     let affected: u64 = match plan.kind {
         STMT_INSERT | STMT_UPDATE | STMT_DELETE | STMT_EXEC_PROCEDURE => affected_rows(mut w, stmt)?,
+        STMT_SELECT => if w.protocol >= 18 { affected_rows(mut w, stmt)? } else { 0 },
         _ => 0,
     }
     QueryResult { columns: plan.columns.clone(), rows: move rows, affected }
@@ -432,6 +448,12 @@ priv fn finish_section(move s: Section) -> Vec<Column> fails { Error } {
             SQL_SHORT => .SmallInt,
             SQL_LONG => .Integer,
             SQL_INT64 => .BigInt,
+            SQL_BOOLEAN => .Boolean,
+            SQL_INT128 => .Int128,
+            SQL_DEC16 => .DecFloat16,
+            SQL_DEC34 => .DecFloat34,
+            SQL_TIME_TZ => .TimeTz,
+            SQL_TIMESTAMP_TZ => .TimestampTz,
             SQL_FLOAT => .Float,
             SQL_DOUBLE | SQL_D_FLOAT => .Double,
             SQL_DATE => .Date,

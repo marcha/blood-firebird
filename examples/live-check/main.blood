@@ -1,9 +1,9 @@
-/// Checks the driver against a real Firebird 2.5 server:
+/// Checks the driver against a real Firebird 2.5, 3, 4 or 5 server:
 ///
 ///     FIREBIRD_HOST=localhost FIREBIRD_DATABASE=employee FIREBIRD_PASSWORD=... \
 ///         blood run live_check.main
 ///
-/// All transactions are read-only and only system tables are read. With the argument `blobs` it
+/// By default transactions are read-only. `writes` opts into a temporary test table. `blobs`
 /// also sends BLOB parameters, which the server keeps in the database file until the transaction
 /// ends.
 namespace live_check
@@ -41,7 +41,7 @@ fn expect(mut r: Report, mut c: firebird.Conn, name: str, sql: str, params: [fir
 
 /// Sends `v` as a parameter of type `sql_type` and expects `want` back.
 fn round_trip(mut r: Report, mut c: firebird.Conn, sql_type: str, v: firebird.Value, want: firebird.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    expect(mut r, mut c, "$sql_type <- $v", "SELECT CAST(? AS $sql_type) FROM RDB$$DATABASE", [v.clone()], want)
+    expect(mut r, mut c, "$sql_type parameter round-trip", "SELECT CAST(? AS $sql_type) FROM RDB$$DATABASE", [v.clone()], want)
 }
 
 /// As `round_trip`, for values that come back unchanged.
@@ -157,7 +157,10 @@ fn check_session(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.s
     let sql = "SELECT MON$$ISOLATION_MODE || ' ' || MON$$READ_ONLY || ' ' || MON$$LOCK_TIMEOUT FROM MON$$TRANSACTIONS WHERE MON$$TRANSACTION_ID = CURRENT_TRANSACTION"
     for (opts, want) in cases {
         let got = c.tx_with(opts) { t => scalar(mut t, sql, [])? }?
-        r.add("transaction options $want", got == firebird.Value.Text(want.clone()), "got $got")
+        // Firebird 4+ may promote both READ COMMITTED variants to READ CONSISTENCY.
+        let promoted = if want == "2 1 -1" { "4 1 -1" } else if want == "3 1 0" { "4 1 0" } else { want.clone() }
+        let ok = got == firebird.Value.Text(want.clone()) || (c.protocol() >= 16 && got == firebird.Value.Text(promoted))
+        r.add("transaction options $want", ok, "got $got")
     }
     let id = "SELECT CURRENT_TRANSACTION FROM RDB$$DATABASE"
     let (a, b) = c.tx() { t => (scalar(mut t, id, [])?, scalar(mut t, id, [])?) }?
@@ -199,8 +202,83 @@ fn check_blobs(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys
     } catch { e => r.add("BLOB of 80001 bytes", false, "$e") }
 }
 
-fn run(mut r: Report, blobs: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error } {
+fn check_modern_types(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if c.protocol() < 13 { return }
+    for b in [true, false] { same(mut r, mut c, "BOOLEAN", .Bool(b)) }
+    same(mut r, mut c, "BOOLEAN", .Null)
+    // Crosses two bitmap bytes, with NULLs interspersed among differently-sized values.
+    try {
+        let values: Vec<firebird.Value> = [.Null, .Int(2), .Null, .Bool(true), .Text("x"), .Null, .Int(7), .Null, .Text("last"), .Null]
+        let res = c.query("SELECT CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS BOOLEAN), CAST(? AS BOOLEAN), CAST(? AS VARCHAR(3)), CAST(? AS DATE), CAST(? AS INTEGER), CAST(? AS BLOB), CAST(? AS VARCHAR(4)), CAST(? AS INTEGER) FROM RDB$$DATABASE", values)?
+        r.add("packed row with 10 mixed parameters", res.rows.len() == 1 && res.rows[0].values == values, "$res")
+    } catch { e => r.add("packed row", false, "$e") }
+    if c.protocol() < 16 { return }
+    for text in ["170141183460469231731687303715884105727", "-170141183460469231731687303715884105728"] {
+        same(mut r, mut c, "INT128", .Text(text.clone()))
+    }
+    same(mut r, mut c, "NUMERIC(38, 8)", .Text("123456789012345678901234567890.12345678"))
+    same(mut r, mut c, "DECFLOAT(16)", .Text("1234567890123456"))
+    same(mut r, mut c, "DECFLOAT(34)", .Text("1234567890123456789012345678901234"))
+    for special in ["NaN", "Infinity", "-Infinity"] { same(mut r, mut c, "DECFLOAT(34)", .Text(special.clone())) }
+    same(mut r, mut c, "TIME WITH TIME ZONE", .Text("12:34:56.1234 +02:00"))
+    same(mut r, mut c, "TIMESTAMP WITH TIME ZONE", .Text("2026-07-01 12:34:56.1234 Europe/Belgrade"))
+    for t in ["INT128", "NUMERIC(38, 8)", "DECFLOAT(16)", "DECFLOAT(34)", "TIME WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE"] {
+        same(mut r, mut c, t, .Null)
+    }
+}
+
+/// Opt-in write tests; commits creation of a fixture, rolls back DML, then drops the fixture.
+fn check_writes(mut r: Report, mut c: firebird.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        c.tx_with(firebird.TxOptions {}) { t =>
+            let _ = t.execute("CREATE TABLE BLOOD_DRIVER_TEST (ID INTEGER PRIMARY KEY, FLAG BOOLEAN, BODY BLOB SUB_TYPE TEXT)", [])?
+        }?
+    } catch { e => { r.add("create write fixture", false, "$e"); return } }
+    let result: Option<firebird.Error> = try {
+        c.tx_with(firebird.TxOptions {}) { t =>
+            let inserted = t.query("INSERT INTO BLOOD_DRIVER_TEST (ID, FLAG, BODY) VALUES (?, ?, ?) RETURNING ID, FLAG, BODY", [.Int(1), .Bool(true), .Text("šđčćž")])?
+            r.add("INSERT RETURNING", inserted.rows.len() == 1 && inserted.rows[0].values == [.Int(1), .Bool(true), .Text("šđčćž")], "$inserted")
+            r.add("insert affected rows", inserted.affected == 1, "$inserted")
+            let changed = t.execute("UPDATE BLOOD_DRIVER_TEST SET FLAG = ? WHERE ID = ?", [.Bool(false), .Int(1)])?
+            r.add("UPDATE affected rows", changed == 1, "$changed")
+            let _ = t.execute("SAVEPOINT BEFORE_DELETE", [])?
+            let deleted = t.execute("DELETE FROM BLOOD_DRIVER_TEST WHERE ID = ?", [.Int(1)])?
+            r.add("DELETE affected rows", deleted == 1, "$deleted")
+            let _ = t.execute("ROLLBACK TO SAVEPOINT BEFORE_DELETE", [])?
+            expect(mut r, mut t, "savepoint rollback", "SELECT FLAG FROM BLOOD_DRIVER_TEST WHERE ID = 1", [], .Bool(false))
+            if t.protocol() >= 18 {
+                let multiple = t.query("INSERT INTO BLOOD_DRIVER_TEST (ID) SELECT 2 FROM RDB$$DATABASE UNION ALL SELECT 3 FROM RDB$$DATABASE RETURNING ID", [])?
+                r.add("Firebird 5 multi-row RETURNING", multiple.rows.len() == 2 && multiple.affected == 2, "$multiple")
+            }
+            fail firebird.Error.Codec("rollback integration fixture")
+        }?
+        .None
+    } catch { e => .Some(e) }
+    match result {
+        .Some(.Codec("rollback integration fixture")) => r.add("write transaction rolled back", true, ""),
+        other => r.add("write transaction", false, "$other"),
+    }
+    expect(mut r, mut c, "rows absent after rollback", "SELECT COUNT(*) FROM BLOOD_DRIVER_TEST", [], .Int(0))
+    try {
+        c.tx_with(firebird.TxOptions {}) { t => let _ = t.execute("DROP TABLE BLOOD_DRIVER_TEST", [])? }?
+    } catch { e => r.add("drop write fixture", false, "$e") }
+    expect(mut r, mut c, "test table absent after cleanup", "SELECT COUNT(*) FROM RDB$$RELATIONS WHERE RDB$$RELATION_NAME = 'BLOOD_DRIVER_TEST'", [], .Int(0))
+}
+
+@derive(Copy)
+struct Options { blobs: bool = false, writes: bool = false }
+
+fn run(mut r: Report, options: Options) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error } {
+    let port = try { std.num.parse_u64(std.os.env("FIREBIRD_PORT") ?? "3050")? } catch { _ => fail firebird.Error.Config("invalid FIREBIRD_PORT") }
+    if port == 0 || port > 65535 { fail firebird.Error.Config("invalid FIREBIRD_PORT") }
+    let auth: firebird.Auth = match std.os.env("FIREBIRD_AUTH") ?? "Srp256" {
+        "Srp256" => .Srp256,
+        "Srp" => .Srp,
+        "Legacy" => .Legacy,
+        _ => fail firebird.Error.Config("FIREBIRD_AUTH must be Srp256, Srp or Legacy"),
+    }
     let c = firebird.connect(firebird.Config {
+        port: port.to_u16(), auth,
         host: std.os.env("FIREBIRD_HOST") ?? "localhost",
         database: std.os.env("FIREBIRD_DATABASE") ?? "",
         user: std.os.env("FIREBIRD_USER") ?? "SYSDBA",
@@ -211,18 +289,25 @@ fn run(mut r: Report, blobs: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Pol
     defer c.close()
     let engine = scalar(mut c, "SELECT RDB$$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM RDB$$DATABASE", [])?
     std.sys.Stdio.eprintln("server $engine, protocol ${c.protocol()}")
+    r.add("wire encryption", c.is_encrypted() == !(auth is .Legacy), "unexpected encryption state")
     check_types(mut r, mut c)?
+    check_modern_types(mut r, mut c)
     check_results(mut r, mut c)?
     check_session(mut r, mut c)?
     check_errors(mut r, mut c)
-    if blobs { check_blobs(mut r, mut c) }
+    if options.blobs { check_blobs(mut r, mut c) }
+    if options.writes { check_writes(mut r, mut c) }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    let blobs = args.len() == 1 && args[0] == "blobs"
+    let options = Options {}
+    for arg in args {
+        if arg == "blobs" { options.blobs = true }
+        if arg == "writes" { options.writes = true }
+    }
     let r = Report {}
-    try { run(mut r, blobs)? } catch { e => r.add("run", false, "$e") }
+    try { run(mut r, options)? } catch { e => r.add("run", false, "$e") }
     std.sys.Stdio.eprintln("${r.passed} passed, ${r.failed} failed")
     if r.failed == 0 { 0 } else { 1 }
 }

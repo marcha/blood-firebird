@@ -1,0 +1,25 @@
+# Disposable test databases; no bind mounts and no legacy authentication settings.
+services:
+  fb3:
+    image: firebirdsql/firebird:3.0.15
+    platform: linux/amd64
+    environment: &environment
+      FIREBIRD_ROOT_PASSWORD: ${FIREBIRD_TEST_PASSWORD:?set by test runner}
+      FIREBIRD_DATABASE: driver.fdb
+    ports: ["127.0.0.1::3050"]
+    healthcheck: &healthcheck
+      test: ["CMD-SHELL", "echo 'SELECT 1 FROM RDB$$DATABASE;' | isql -b -user SYSDBA -password \"$$FIREBIRD_ROOT_PASSWORD\" localhost:/var/lib/firebird/data/driver.fdb > /dev/null"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+  fb4:
+    image: firebirdsql/firebird:4.0.8
+    platform: linux/amd64
+    environment: *environment
+    ports: ["127.0.0.1::3050"]
+    healthcheck: *healthcheck
+  fb5:
+    image: firebirdsql/firebird:5.0.5
+    environment: *environment
+    ports: ["127.0.0.1::3050"]
+    healthcheck: *healthcheck

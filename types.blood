@@ -9,6 +9,13 @@ pub enum SqlType {
     SmallInt,
     Integer,
     BigInt,
+    Boolean,
+    /// Firebird 4+: fetched as exact server-formatted text, without f64 conversion.
+    Int128,
+    DecFloat16,
+    DecFloat34,
+    TimeTz,
+    TimestampTz,
     Float,
     Double,
     Date,
@@ -50,6 +57,7 @@ pub struct BlobId {
 pub enum Value {
     Null,
     Int(i64),
+    Bool(bool),
     /// `NUMERIC` and `DECIMAL` with a scale.
     Decimal(decimal.Decimal),
     Double(f64),
@@ -67,6 +75,7 @@ priv fn Value.kind(v: Value) -> str {
     match v {
         .Null => "NULL",
         .Int(_) => "Int",
+        .Bool(_) => "Bool",
         .Decimal(_) => "Decimal",
         .Double(_) => "Double",
         .Text(_) => "Text",
@@ -105,6 +114,15 @@ pub fn Row.int(r: Row, i: u64) -> Option<i64> fails { Error } {
         .Null => .None,
         .Int(n) => .Some(n),
         other => fail wrong_kind(i, other, "Int"),
+    }
+}
+
+/// Boolean in column `i`; `.None` for NULL.
+pub fn Row.boolean(r: Row, i: u64) -> Option<bool> fails { Error } {
+    match r.at(i)? {
+        .Null => .None,
+        .Bool(b) => .Some(b),
+        other => fail wrong_kind(i, other, "Bool"),
     }
 }
 
@@ -164,7 +182,7 @@ pub fn Row.time(r: Row, i: u64) -> Option<std.time.TimeOfDay> fails { Error } {
     }
 }
 
-/// Timestamp in column `i`; `.None` for NULL. Firebird 2.5 timestamps carry no time zone.
+/// Timestamp without a time zone in column `i`; `.None` for NULL.
 pub fn Row.timestamp(r: Row, i: u64) -> Option<std.time.DateTime> fails { Error } {
     match r.at(i)? {
         .Null => .None,
@@ -258,6 +276,11 @@ priv fn build_row_blr(columns: [Column]) -> Vec<u8> {
             .SmallInt => put_blr_scaled(mut out, BLR_SHORT, col.scale),
             .Integer => put_blr_scaled(mut out, BLR_LONG, col.scale),
             .BigInt => put_blr_scaled(mut out, BLR_INT64, col.scale),
+            .Boolean => out.push(BLR_BOOL),
+            .Int128 | .DecFloat16 | .DecFloat34 | .TimeTz | .TimestampTz => {
+                out.push(BLR_VARYING)
+                push_u16_le(mut out, 128)
+            },
             .Float => out.push(BLR_FLOAT),
             .Double => out.push(BLR_DOUBLE),
             .Date => out.push(BLR_DATE),
@@ -294,13 +317,19 @@ priv fn trim_blanks(mut data: Vec<u8>) {
     data.truncate(n)
 }
 
-/// Reads one row; values of NULL columns are present on the wire but mean nothing.
+/// Reads legacy rows or protocol 13+ packed rows, where NULL payloads are omitted.
 priv fn take_row(mut w: Wire, columns: [Column]) -> Row needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let values: Vec<Value> = Vec.with_capacity(columns.len())
     let bad: Option<Error> = .None
-    for col in columns {
+    let nulls = if w.protocol >= 13 { take_padded(mut w, (columns.len() + 7) / 8)? } else { [] }
+    for i in 0u64..columns.len() {
+        let col = columns[i]
+        if w.protocol >= 13 && nulls[i / 8] & (1u8 << (i % 8).to_u8()) != 0 {
+            values.push(.Null)
+            continue
+        }
         let raw: RawValue = take_raw(mut w, col)?
-        if take_i32(mut w)? != 0 {
+        if w.protocol < 13 && take_i32(mut w)? != 0 {
             values.push(.Null)
             continue
         }
@@ -329,6 +358,8 @@ priv fn take_raw(mut w: Wire, col: Column) -> RawValue needs { std.sys.Net, std.
     match col.sql_type {
         .Char | .Null => .Data(take_padded(mut w, col.length.to_u64())?),
         .Varchar => .Data(take_opaque(mut w, col.length.to_u32())?),
+        .Int128 | .DecFloat16 | .DecFloat34 | .TimeTz | .TimestampTz => .Data(take_opaque(mut w, 128)?),
+        .Boolean => .Data(take_padded(mut w, 1)?),
         .SmallInt | .Integer | .Float | .Date | .Time => .Word(take_i32(mut w)?),
         .BigInt | .Double | .Blob => .Long(take_i64(mut w)?),
         .Timestamp => {
@@ -342,6 +373,13 @@ priv fn take_raw(mut w: Wire, col: Column) -> RawValue needs { std.sys.Net, std.
 priv fn decode_raw(move raw: RawValue, col: Column) -> Value fails { Error } {
     match move raw {
         .Data(data) => {
+            if col.sql_type is .Boolean {
+                if data.len() != 1 || data[0] > 1 { fail Error.Codec("invalid BOOLEAN value") }
+                return .Bool(data[0] == 1)
+            }
+            if col.sql_type is .Int128 | .DecFloat16 | .DecFloat34 | .TimeTz | .TimestampTz {
+                return text_value(move data)
+            }
             if col.sub_type & 0xff == CHARSET_OCTETS { return Value.Bytes(move data) }
             if col.sql_type is .Char { trim_blanks(mut data) }
             text_value(move data)
@@ -373,6 +411,11 @@ priv fn put_param(mut blr: Vec<u8>, mut data: Vec<u8>, v: Value) fails { Error }
         .Null => {
             put_text_param(mut blr, mut data, [])?
             is_null = true
+        },
+        .Bool(b) => {
+            blr.push(BLR_BOOL)
+            data.push(if b { 1 } else { 0 })
+            put_padding(mut data, 1)
         },
         .Int(n) => {
             put_blr_scaled(mut blr, BLR_INT64, 0)

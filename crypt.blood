@@ -1,0 +1,135 @@
+/// Streaming wire encryption for Firebird. ChaCha uses the stdlib block primitive.
+namespace firebird
+
+priv struct StreamCipher {
+    chacha: bool = false,
+    key: [u8; 32] = [0; 32],
+    nonce: [u8; 12] = [0; 12],
+    counter: u64 = 0,
+    wide_counter: bool = false,
+    block: [u8; 64] = [0; 64],
+    used: u64 = 64,
+    permutation: [u8; 256] = [0; 256],
+    i: u32 = 0,
+    j: u32 = 0,
+}
+
+priv fn arc4_cipher(key: [u8]) -> StreamCipher fails { Error } {
+    if key.len() == 0 { fail Error.Protocol("empty wire encryption key") }
+    let c = StreamCipher {}
+    for i in 0u64..256 { c.permutation[i] = i.to_u8() }
+    let j: u32 = 0
+    for i in 0u64..256 {
+        j = (j + c.permutation[i].to_u32() + key[i % key.len()].to_u32()) & 255
+        let tmp = c.permutation[i]
+        c.permutation[i] = c.permutation[j.to_u64()]
+        c.permutation[j.to_u64()] = tmp
+    }
+    c
+}
+
+priv fn chacha_cipher(key: [u8], iv: [u8]) -> StreamCipher fails { Error } {
+    if iv.len() != 8 && iv.len() != 12 && iv.len() != 16 { fail Error.Protocol("invalid ChaCha nonce length") }
+    let c = StreamCipher { chacha: true, key: std.crypto.sha256(key), wide_counter: iv.len() == 8 }
+    if iv.len() == 8 {
+        for i in 0u64..8 { c.nonce[i + 4] = iv[i] }
+    } else {
+        for i in 0u64..12 { c.nonce[i] = iv[i] }
+        if iv.len() == 16 { c.counter = std.bytes.load_u32_be(iv, 12).to_u64() }
+    }
+    c
+}
+
+priv fn cipher_xor(mut c: StreamCipher, mut data: Vec<u8>) fails { Error } {
+    for at in 0u64..data.len() {
+        if c.chacha {
+            if c.used == 64 {
+                if !c.wide_counter && c.counter > std.u32.MAX.to_u64() { fail Error.Protocol("ChaCha stream counter exhausted") }
+                if c.wide_counter {
+                    let hi = c.counter >> 32
+                    for i in 0u64..4 { c.nonce[i] = (hi >> (i * 8) & 255).to_u8() }
+                }
+                std.crypto.chacha20_block(c.key, c.counter.to_u32(), c.nonce, mut c.block)
+                if c.counter == std.u64.MAX { fail Error.Protocol("ChaCha stream counter exhausted") }
+                c.counter += 1
+                c.used = 0
+            }
+            data[at] = data[at] ^ c.block[c.used]
+            c.used += 1
+        } else {
+            c.i = (c.i + 1) & 255
+            c.j = (c.j + c.permutation[c.i.to_u64()].to_u32()) & 255
+            let tmp = c.permutation[c.i.to_u64()]
+            c.permutation[c.i.to_u64()] = c.permutation[c.j.to_u64()]
+            c.permutation[c.j.to_u64()] = tmp
+            let index = (c.permutation[c.i.to_u64()].to_u32() + c.permutation[c.j.to_u64()].to_u32()) & 255
+            data[at] = data[at] ^ c.permutation[index.to_u64()]
+        }
+    }
+}
+
+/// Choose a plugin only from a server-advertised Symmetric key entry.
+priv fn choose_cipher(key: [u8], keys: [u8]) -> (str, StreamCipher) fails { Error } {
+    let at: u64 = 0
+    let symmetric = false
+    let plugins = ""
+    let arc4 = false
+    let selected: Option<(str, StreamCipher)> = .None
+    while at < keys.len() {
+        if at + 2 > keys.len() { fail Error.Protocol("truncated encryption key descriptor") }
+        let tag = keys[at]
+        let len = keys[at + 1].to_u64()
+        at += 2
+        if at + len > keys.len() { fail Error.Protocol("truncated encryption key data") }
+        let data = keys[at..at + len]
+        match tag {
+            0 => {
+                symmetric = std.text.from_utf8_lossy(data) == "Symmetric"
+                plugins = ""
+            },
+            1 => if symmetric {
+                plugins = " ${std.text.from_utf8_lossy(data)} "
+                if plugins.contains(" Arc4 ") { arc4 = true }
+            },
+            3 => if symmetric {
+                let split: u64 = 0
+                while split < data.len() && data[split] != 0 { split += 1 }
+                if split < data.len() {
+                    let name = std.text.from_utf8_lossy(data[0..split])
+                    if (name == "ChaCha64" || name == "ChaCha") && plugins.contains(" $name ") {
+                        selected = .Some((name, chacha_cipher(key, data[split + 1..data.len()])?))
+                    }
+                }
+            },
+            _ => (),
+        }
+        at += len
+    }
+    if selected is .Some(pair) { return pair.clone() }
+    if arc4 { return ("Arc4", arc4_cipher(key)?) }
+    fail Error.Unsupported("server offers no supported wire encryption (ChaCha64, ChaCha or Arc4)")
+}
+
+priv fn enable_encryption(mut w: Wire, key: [u8], keys: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (name, cipher) = choose_cipher(key, keys)?
+    begin(mut w, OP_CRYPT)
+    put_str(mut w.tx, name)
+    put_str(mut w.tx, "Symmetric")
+    flush(mut w)?
+    // The response to OP_CRYPT is already encrypted. No application request precedes it.
+    if w.rx.len() != w.rx_pos { fail protocol_error(mut w, "unexpected buffered data before encryption") }
+    w.encrypt = .Some(cipher.clone())
+    w.decrypt = .Some(move cipher)
+    let _ = take_response(mut w)?
+}
+
+priv fn transform_stream(mut state: Option<StreamCipher>, mut data: Vec<u8>) fails { Error } {
+    let saved = std.mem.take(mut state)
+    match move saved {
+        .Some(cipher) => {
+            cipher_xor(mut cipher, mut data)?
+            state = .Some(move cipher)
+        },
+        .None => (),
+    }
+}

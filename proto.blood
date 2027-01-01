@@ -1,4 +1,4 @@
-/// Numeric constants of the Firebird remote protocol, version 10 to 12.
+/// Numeric constants of the Firebird remote protocol, version 10 to 18.
 namespace firebird
 
 // Packet operations.
@@ -27,6 +27,11 @@ priv const OP_INFO_SQL: i32 = 70
 priv const OP_DUMMY: i32 = 71
 priv const OP_EXECUTE2: i32 = 76
 priv const OP_SQL_RESPONSE: i32 = 78
+priv const OP_CONT_AUTH: i32 = 92
+priv const OP_ACCEPT_DATA: i32 = 94
+priv const OP_CRYPT: i32 = 96
+priv const OP_CRYPT_KEY_CALLBACK: i32 = 97
+priv const OP_COND_ACCEPT: i32 = 98
 
 priv const CONNECT_VERSION: i32 = 3
 priv const ARCH_GENERIC: i32 = 1
@@ -117,6 +122,12 @@ priv const SQL_TIME: i32 = 560
 priv const SQL_DATE: i32 = 570
 priv const SQL_INT64: i32 = 580
 priv const SQL_NULL: i32 = 32766
+priv const SQL_BOOLEAN: i32 = 32764
+priv const SQL_INT128: i32 = 32752
+priv const SQL_DEC16: i32 = 32760
+priv const SQL_DEC34: i32 = 32762
+priv const SQL_TIME_TZ: i32 = 32756
+priv const SQL_TIMESTAMP_TZ: i32 = 32754
 
 // Binary language representation used to describe message buffers.
 priv const BLR_VERSION5: u8 = 5
@@ -133,6 +144,7 @@ priv const BLR_INT64: u8 = 16
 priv const BLR_DOUBLE: u8 = 27
 priv const BLR_TIMESTAMP: u8 = 35
 priv const BLR_VARYING: u8 = 37
+priv const BLR_BOOL: u8 = 23
 priv const BLR_END: u8 = 255
 priv const BLR_EOC: u8 = 76
 

@@ -19,6 +19,9 @@ priv linear struct Wire {
     /// Overall deadline, used while logging in.
     priv deadline: u64,
     priv broken: bool,
+    priv protocol: i32 = 12,
+    priv encrypt: Option<StreamCipher> = .None,
+    priv decrypt: Option<StreamCipher> = .None,
 }
 
 priv fn wire_new(move transport: Transport, timeout_ms: u64, deadline: u64) -> Wire {
@@ -70,7 +73,12 @@ priv fn begin(mut w: Wire, op: i32) {
 priv fn flush(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if w.broken { fail Error.Closed }
     let deadline: u64 = wire_deadline(w)
-    try { transport_write(mut w.transport, w.tx, deadline)? } catch {
+    let data: Vec<u8> = w.tx.clone()
+    defer data.zeroize()
+    try {
+        transform_stream(mut w.encrypt, mut data)?
+        transport_write(mut w.transport, data, deadline)?
+    } catch {
         err => {
             w.broken = true
             fail err
@@ -88,7 +96,13 @@ priv fn need(mut w: Wire, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
     w.rx_pos = 0
     let deadline: u64 = wire_deadline(w)
     while w.rx.len() < n {
-        try { transport_read(mut w.transport, mut w.rx, deadline)? } catch {
+        try {
+            let part = std.bytes.Bytes.new()
+            transport_read(mut w.transport, mut part, deadline)?
+            let data = part.into_vec()
+            transform_stream(mut w.decrypt, mut data)?
+            w.rx.push_bytes(data)
+        } catch {
             err => {
                 w.broken = true
                 fail err

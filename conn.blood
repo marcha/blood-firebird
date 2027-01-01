@@ -18,7 +18,7 @@ pub linear struct Conn {
 }
 
 /// Connects and logs in.
-pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     check_config(cfg)?
     let deadline: u64 = deadline_after(cfg.connect_timeout_ms)
     let transport: Transport = transport_dial(cfg.host, cfg.port, deadline)?
@@ -26,10 +26,11 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Po
 }
 
 /// Logs in over an open transport, closing it on failure.
-priv fn connect_over(cfg: Config, move transport: Transport, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn connect_over(cfg: Config, move transport: Transport, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let w: Wire = wire_new(move transport, cfg.io_timeout_ms, deadline)
     let res: Result<(i32, i32), Error> = try {
-        let protocol: i32 = negotiate(mut w, cfg)?
+        let protocol: i32 = if cfg.auth is .Legacy { negotiate(mut w, cfg)? } else { negotiate_modern(mut w, cfg)? }
+        w.protocol = protocol
         let db: i32 = attach(mut w, cfg)?
         .Ok((protocol, db))
     } catch { err => .Err(err) }
@@ -102,7 +103,7 @@ priv fn attach(mut w: Wire, cfg: Config) -> i32 needs { std.sys.Net, std.sys.Pol
     dpb.push_u32_le(SQL_DIALECT.to_u32())
     put_item(mut dpb, DPB_LC_CTYPE, "UTF8")
     put_item(mut dpb, DPB_USER_NAME, cfg.user)
-    put_item(mut dpb, DPB_PASSWORD, cfg.password)
+    if cfg.auth is .Legacy { put_item(mut dpb, DPB_PASSWORD, cfg.password) }
     if cfg.role != "" { put_item(mut dpb, DPB_SQL_ROLE_NAME, cfg.role) }
     if cfg.process_name != "" { put_item(mut dpb, DPB_PROCESS_NAME, cfg.process_name) }
     dpb.push(DPB_UTF8_FILENAME)
@@ -144,8 +145,11 @@ pub fn Conn.is_closed(c: Conn) -> bool { c.wire.broken }
 /// True inside of `Conn.tx`.
 pub fn Conn.in_tx(c: Conn) -> bool { c.tx is .Some(_) }
 
-/// Agreed protocol version: 10, 11 or 12.
+/// Agreed wire protocol version (10–12 for legacy, 13–18 for SRP).
 pub fn Conn.protocol(c: Conn) -> i32 { c.protocol }
+
+/// True after successful wire encryption negotiation.
+pub fn Conn.is_encrypted(c: Conn) -> bool { c.wire.encrypt is .Some(_) }
 
 /// Runs `body` in a transaction with the options from `Config.tx`. Commits when `body` returns
 /// and rolls back when it fails.

@@ -78,7 +78,7 @@ priv fn wire_long(mut out: Vec<u8>, v: u64) {
 }
 
 test "query decodes every column type" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let cols: Vec<TestColumn> = [
             TestColumn { name: "C", kind: 453, sub_type: 4, length: 12 },
             TestColumn { name: "V", kind: 449, sub_type: 4, length: 40 },
@@ -164,7 +164,7 @@ test "query decodes every column type" {
 }
 
 test "outside of tx each statement is committed, or rolled back when it fails" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         // An UPDATE that changes three rows.
         srv_ok(mut script, 21, 0, [])
@@ -292,7 +292,7 @@ test "dates and times survive the round trip" {
 }
 
 test "a RETURNING statement and a BLOB parameter" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         srv_ok(mut script, 21, 0, [])
         srv_prepared(mut script, 8, [TestColumn { name: "ID", kind: 496, length: 4 }], [
@@ -327,7 +327,7 @@ test "a RETURNING statement and a BLOB parameter" {
 }
 
 test "BLOB columns are loaded, or left as addresses" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         for load in [true, false] {
             let script: Vec<u8> = []
             srv_ok(mut script, 21, 0, [])
@@ -383,7 +383,7 @@ test "long text is cut between characters" {
 }
 
 test "a column description that does not fit into one answer is completed" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let cols: Vec<TestColumn> = [
             TestColumn { name: "A", kind: 496, length: 4 },
             TestColumn { name: "B", kind: 496, length: 4 },
@@ -428,7 +428,7 @@ test "a column description that does not fit into one answer is completed" {
 }
 
 test "a bad value does not disturb the rows behind it" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         srv_ok(mut script, 21, 0, [])
         srv_prepared(mut script, 1, [TestColumn { name: "T", kind: 560, length: 4 }], [])
@@ -447,7 +447,7 @@ test "a bad value does not disturb the rows behind it" {
 }
 
 test "transaction statements and wrong parameter counts are refused" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let script: Vec<u8> = []
         for kind in [10i32, 1] {
             srv_ok(mut script, 21, 0, [])

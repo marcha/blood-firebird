@@ -12,6 +12,7 @@ fn show(v: firebird.Value) -> str {
     match v {
         .Null => "NULL",
         .Int(n) => "$n",
+        .Bool(b) => "$b",
         .Decimal(d) => d.to_str(),
         .Double(x) => "$x",
         .Text(s) => s.clone(),
@@ -27,8 +28,17 @@ fn print_line(cells: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError }
     std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(cells, "\t")}\n"))?
 }
 
-fn run(sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error, std.sys.IoError } {
+fn run(sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { firebird.Error, std.sys.IoError } {
+    let port = try { std.num.parse_u64(std.os.env("FIREBIRD_PORT") ?? "3050")? } catch { _ => fail firebird.Error.Config("invalid FIREBIRD_PORT") }
+    if port == 0 || port > 65535 { fail firebird.Error.Config("invalid FIREBIRD_PORT") }
+    let auth: firebird.Auth = match std.os.env("FIREBIRD_AUTH") ?? "Srp256" {
+        "Srp256" => .Srp256,
+        "Srp" => .Srp,
+        "Legacy" => .Legacy,
+        _ => fail firebird.Error.Config("FIREBIRD_AUTH must be Srp256, Srp or Legacy"),
+    }
     let conn = firebird.connect(firebird.Config {
+        port: port.to_u16(), auth,
         host: env_or("FIREBIRD_HOST", "localhost"),
         database: env_or("FIREBIRD_DATABASE", ""),
         user: env_or("FIREBIRD_USER", "SYSDBA"),
@@ -41,7 +51,7 @@ fn run(sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, 
     for row in res.rows { print_line([show(v) for v in row.values])? }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() != 1 {
         std.sys.Stdio.eprintln("usage: query SQL")

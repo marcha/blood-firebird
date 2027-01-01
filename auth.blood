@@ -1,0 +1,205 @@
+/// Firebird SRP/Srp256 protocol adapter. Hashing and integer arithmetic use Blood stdlib.
+/// Protocol reference: FirebirdSQL/firebird src/auth/SecureRemotePassword/{srp.cpp,srp.h}.
+namespace firebird
+
+priv const SRP_PRIME: str = "E67D2E994B2F900C3F41F08F5BB2627ED0D49EE1FE767A52EFCD565CD6E768812C3E1E9CE8F0A8BEA6CB13CD29DDEBF7A96D4A93B55D488DF099A15C89DCB0640738EB2CBDD9A8F7BAB561AB1B0DC1C6CDABF303264A08D1BCA932D1F1EE428B619D970F342ABA9A65793B8B2F041AE5364350C16F735F56ECBCA87BD57B29E7"
+
+priv fn auth_plugin(auth: Auth) -> str {
+    match auth { .Srp256 => "Srp256", .Srp => "Srp", .Legacy => "Legacy_Auth" }
+}
+
+priv fn big_hex(s: str) -> std.bigint.BigInt fails { Error } {
+    try { std.bigint.BigInt.parse_radix(s, 16)? } catch { _ => fail Error.Protocol("invalid SRP integer") }
+}
+
+priv fn big_bytes(b: [u8]) -> std.bigint.BigInt fails { Error } { big_hex(std.enc.hex_str(b))? }
+
+priv fn big_wire(n: std.bigint.BigInt) -> Vec<u8> fails { Error } {
+    let s = n.to_str_radix(16)
+    if s.len() % 2 != 0 { s = "0$s" }
+    try { std.enc.hex_decode_vec(s)? } catch { _ => fail Error.Protocol("invalid SRP integer encoding") }
+}
+
+priv fn srp_mod(n: std.bigint.BigInt, modulus: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    let r = try { n.rem(modulus)? } catch { _ => fail Error.Protocol("invalid SRP modulus") }
+    if r.is_neg() { r.add(modulus) } else { r }
+}
+
+/// Ordinary modular exponentiation for protocol interoperability. No custom cryptographic primitive.
+priv fn srp_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, modulus: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    let b = base.clone()
+    let e = exp.clone()
+    let out = std.bigint.BigInt.one()
+    while !e.is_zero() {
+        if e.to_u64_wrapping() & 1 != 0 { out = srp_mod(out.mul(b), modulus)? }
+        e = e.shr(1)
+        if !e.is_zero() { b = srp_mod(b.mul(b), modulus)? }
+    }
+    out
+}
+
+priv struct SrpClient {
+    secret: std.bigint.BigInt,
+    public_key: std.bigint.BigInt,
+}
+
+priv fn srp_new(random: [u8]) -> SrpClient fails { Error } {
+    let n = big_hex(SRP_PRIME)?
+    let secret = big_bytes(random)?
+    if secret.is_zero() { fail Error.Config("random source returned an all-zero SRP secret") }
+    let public_key = srp_pow(std.bigint.BigInt.from_u64(2), secret, n)?
+    SrpClient { secret: move secret, public_key: move public_key }
+}
+
+/// Returns the hexadecimal client proof and the binary session key.
+priv fn srp_proof(client: SrpClient, cfg: Config, challenge: [u8]) -> (str, Vec<u8>) fails { Error } {
+    if challenge.len() < 4 { fail Error.Protocol("truncated SRP challenge") }
+    let salt_len = std.bytes.load_u16_le(challenge, 0).to_u64()
+    if salt_len == 0 || salt_len > 64 || salt_len + 4 > challenge.len() { fail Error.Protocol("invalid SRP salt length") }
+    let key_len = std.bytes.load_u16_le(challenge, salt_len + 2).to_u64()
+    if key_len == 0 || key_len > 256 || salt_len + key_len + 4 != challenge.len() { fail Error.Protocol("invalid SRP public key length") }
+    let salt = challenge[2..salt_len + 2]
+    for b in salt { if b == 0 { fail Error.Protocol("NUL in SRP salt") } }
+    let key_text = std.text.from_utf8_lossy(challenge[salt_len + 4..challenge.len()])
+    let server_key = big_hex(key_text)?
+    let n = big_hex(SRP_PRIME)?
+    if server_key.is_neg() || server_key.is_zero() || server_key >= n { fail Error.Protocol("invalid SRP server public key") }
+    let g = std.bigint.BigInt.from_u64(2)
+    let n_bytes = big_wire(n)?
+    let k_data = n_bytes.clone()
+    for _ in 0u64..127 { k_data.push(0) }
+    k_data.push(2)
+    let k = big_bytes(std.crypto.sha1(k_data))?
+    let ab = big_wire(client.public_key)?
+    ab.push_bytes(big_wire(server_key)?)
+    let u = big_bytes(std.crypto.sha1(ab))?
+    if u.is_zero() { fail Error.Protocol("invalid SRP scramble") }
+    let login = std.text.ascii_upper_str(cfg.user)
+    let credentials = std.bytes.of_str("$login:${cfg.password}")
+    let x_data: Vec<u8> = []
+    x_data.push_bytes(salt)
+    x_data.push_bytes(std.crypto.sha1(credentials))
+    credentials.zeroize()
+    let x = big_bytes(std.crypto.sha1(x_data))?
+    x_data.zeroize()
+    let gx = srp_pow(g, x, n)?
+    let base = srp_mod(server_key.sub(srp_mod(k.mul(gx), n)?), n)?
+    let exponent = srp_mod(client.secret.add(srp_mod(u.mul(x), n)?), n)?
+    let secret = big_wire(srp_pow(base, exponent, n)?)?
+    let session: Vec<u8> = []
+    session.push_bytes(std.crypto.sha1(secret))
+    secret.zeroize()
+    // Firebird's proof prefix uses modular exponentiation, not the RFC's XOR.
+    let prefix = srp_pow(big_bytes(std.crypto.sha1(n_bytes))?, big_bytes(std.crypto.sha1([2]))?, n)?
+    let proof_data = big_wire(prefix)?
+    proof_data.push_bytes(big_wire(big_bytes(std.crypto.sha1(std.bytes.of_str(login)))?)?)
+    proof_data.push_bytes(salt)
+    proof_data.push_bytes(big_wire(client.public_key)?)
+    proof_data.push_bytes(big_wire(server_key)?)
+    proof_data.push_bytes(session)
+    let proof = if cfg.auth is .Srp256 { big_bytes(std.crypto.sha256(proof_data))? } else { big_bytes(std.crypto.sha1(proof_data))? }
+    proof_data.zeroize()
+    (std.enc.hex_str_in(big_wire(proof)?, .Upper), move session)
+}
+
+/// Authentication rounds are bounded; the selected plugin cannot change mid-connection.
+priv fn authenticate(mut w: Wire, cfg: Config, client: SrpClient, move data: Vec<u8>, plugin: str, move keys: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let expected = auth_plugin(cfg.auth)
+    if plugin != expected { fail Error.Unsupported("server selected authentication $plugin; expected $expected") }
+    let session: Vec<u8> = []
+    defer session.zeroize()
+    let proved = false
+    for _ in 0..8 {
+        let outgoing = if data.len() == 0 && !proved {
+            std.enc.hex_str_in(big_wire(client.public_key)?, .Upper)
+        } else {
+            if proved { fail protocol_error(mut w, "server requested SRP proof twice") }
+            let (proof, key) = srp_proof(client, cfg, data)?
+            session = move key
+            proved = true
+            proof
+        }
+        begin(mut w, OP_CONT_AUTH)
+        put_str(mut w.tx, outgoing)
+        put_str(mut w.tx, expected)
+        put_str(mut w.tx, expected)
+        put_opaque(mut w.tx, [])
+        flush(mut w)?
+        let op = take_op(mut w)?
+        if op == OP_RESPONSE {
+            let response = take_response_body(mut w, op)?
+            if !proved { fail protocol_error(mut w, "authentication completed without SRP proof") }
+            keys.push_bytes(response.data)
+            enable_encryption(mut w, session, keys)?
+            session.zeroize()
+            return
+        }
+        if op != OP_CONT_AUTH { fail protocol_error(mut w, "unexpected authentication operation $op") }
+        data = take_opaque(mut w, 1024)?
+        let next = take_opaque(mut w, 64)?
+        if next.len() != 0 && std.text.from_utf8_lossy(next) != expected { fail protocol_error(mut w, "authentication plugin changed") }
+        let _ = take_opaque(mut w, 1024)?
+        keys.push_bytes(take_opaque(mut w, 4096)?)
+    }
+    fail protocol_error(mut w, "too many authentication rounds")
+}
+
+/// Offer only modern protocols when modern authentication is requested.
+priv fn negotiate_modern(mut w: Wire, cfg: Config) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let random = try { std.sys.Random.bytes(32)? } catch { _ => fail Error.Io("could not obtain SRP randomness") }
+    let client = srp_new(random)?
+    random.zeroize()
+    let plugin = auth_plugin(cfg.auth)
+    let ident: Vec<u8> = []
+    put_item(mut ident, CNCT_USER, "blood")
+    put_item(mut ident, CNCT_HOST, "blood")
+    put_item(mut ident, CNCT_USER_VERIFICATION, "")
+    put_item(mut ident, 9, std.text.ascii_upper_str(cfg.user))
+    put_item(mut ident, 8, plugin)
+    put_item(mut ident, 10, plugin)
+    let public_key = std.bytes.of_str(std.enc.hex_str_in(big_wire(client.public_key)?, .Upper))
+    let at: u64 = 0
+    let part: u8 = 0
+    while at < public_key.len() {
+        let count = std.num.min<u64>(254, public_key.len() - at)
+        ident.push_bytes([7, (count + 1).to_u8(), part])
+        ident.push_bytes(public_key[at..at + count])
+        at += count
+        part += 1
+    }
+    ident.push_bytes([11, 4, 2, 0, 0, 0]) // WireCrypt = Required
+    begin(mut w, OP_CONNECT)
+    put_i32(mut w.tx, OP_ATTACH)
+    put_i32(mut w.tx, CONNECT_VERSION)
+    put_i32(mut w.tx, ARCH_GENERIC)
+    put_str(mut w.tx, cfg.database)
+    put_i32(mut w.tx, 6)
+    put_opaque(mut w.tx, ident)
+    for version in 13i32..19 {
+        put_i32(mut w.tx, version | -32768)
+        put_i32(mut w.tx, ARCH_GENERIC)
+        put_i32(mut w.tx, 0)
+        put_i32(mut w.tx, PTYPE_BATCH_SEND)
+        put_i32(mut w.tx, (version - 12) * 2)
+    }
+    flush(mut w)?
+    let op = take_op(mut w)?
+    if op == OP_RESPONSE { let _ = take_response_body(mut w, op)? }
+    if op == OP_REJECT { fail Error.Unsupported("server rejected SRP protocols 13–18; Firebird 2.5 requires explicit Auth.Legacy") }
+    if op == OP_CRYPT_KEY_CALLBACK { fail Error.Unsupported("database encryption key callbacks are not supported") }
+    if op != OP_COND_ACCEPT { fail protocol_error(mut w, "expected conditional SRP accept, received $op") }
+    let version = take_i32(mut w)? & 0x7fff
+    let arch = take_i32(mut w)?
+    let delivery = take_i32(mut w)?
+    if version < 13 || version > 18 || arch != ARCH_GENERIC || (delivery < 2 || delivery > PTYPE_BATCH_SEND) {
+        fail protocol_error(mut w, "unsupported protocol, architecture or delivery flags")
+    }
+    let data = take_opaque(mut w, 1024)?
+    let selected = take_opaque(mut w, 64)?
+    let authenticated = take_i32(mut w)?
+    let keys = take_opaque(mut w, 4096)?
+    if authenticated != 0 { fail protocol_error(mut w, "SRP accepted before client proof") }
+    w.protocol = version
+    authenticate(mut w, cfg, client, move data, std.text.from_utf8_lossy(selected), move keys)?
+    version
+}

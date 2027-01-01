@@ -1,0 +1,150 @@
+/// Protocol and interoperability regressions for Firebird 3–5.
+namespace firebird
+
+priv fn fixed_srp() -> SrpClient fails { Error } {
+    srp_new(std.enc.hex_decode_vec("60975527035CF2AD1989806F0407210BC81EDC04E2762A56AFD529DDDA2D4393") ?? [])?
+}
+
+priv fn srp_challenge(key: str) -> Vec<u8> {
+    let challenge: Vec<u8> = [32, 0]
+    challenge.push_str("0123456789abcdef0123456789abcdef")
+    push_u16_le(mut challenge, key.len().to_u32())
+    challenge.push_str(key)
+    challenge
+}
+
+test "SRP and Srp256 match independently calculated server session and proofs" {
+    // Expected session calculated from the server equation with fixed private test keys.
+    let challenge = srp_challenge("701C1E4AFF103BB4107303C088E6702DF0C95BB63EAA5EB033ECF68CF1EAC6DFB81C803F3A7BCB32DC50BC4CE7AE5EB3CB76E3BEBAEB3C78459593324CC10C76A23DF6CEAC6AF1584EACDBC6F08D7339DE4817FE0B923B89B135C68146AF101EC34FDB2B73B5C0F1D27AD9AFC574510252443E41595DBB8FDB46DA12F349A45E")
+    let cfg = test_config()
+    cfg.auth = .Srp256
+    let (proof, session) = srp_proof(fixed_srp()?, cfg, challenge)?
+    assert proof == "5A3B5A4866D98965222425D8FD5EC43EB868F4DDFDF22723112287544F5E6C13"
+    assert std.enc.hex_str(session) == "d8748d715ea21198df7c765fb673c6189da59a1d"
+    cfg.auth = .Srp
+    let (old_proof, old_session) = srp_proof(fixed_srp()?, cfg, challenge)?
+    assert old_proof == "8FC373D967A08D43C5EAC01145F33E87D21380FE"
+    assert old_session == session
+}
+
+test "SRP rejects malformed challenges and invalid public keys" {
+    let cfg = test_config()
+    cfg.auth = .Srp256
+    let client = fixed_srp()?
+    let cases: Vec<Vec<u8>> = [[], [0, 0, 0, 0], [255, 255, 0, 0], srp_challenge("0"), srp_challenge(SRP_PRIME), srp_challenge("-1"), srp_challenge("xyz")]
+    for challenge in cases {
+        let got: Option<Error> = try { let _ = srp_proof(client, cfg, challenge)?; .None } catch { e => .Some(e) }
+        assert got is .Some(.Protocol(_))
+    }
+}
+
+test "wire ciphers match known vectors and preserve state across fragments" {
+    let arc = arc4_cipher(std.bytes.of_str("Key"))?
+    let first = std.bytes.of_str("Plain")
+    let rest = std.bytes.of_str("text")
+    cipher_xor(mut arc, mut first)?
+    cipher_xor(mut arc, mut rest)?
+    first.push_bytes(rest)
+    assert std.enc.hex_str(first) == "bbf316e8d940af0ad3"
+    let c = StreamCipher { chacha: true }
+    let a: Vec<u8> = Vec.filled(7, 0)
+    let b: Vec<u8> = Vec.filled(57, 0)
+    cipher_xor(mut c, mut a)?
+    cipher_xor(mut c, mut b)?
+    a.push_bytes(b)
+    assert std.enc.hex_str(a) == "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"
+    // Counter high word for Firebird ChaCha64 occupies the first nonce word.
+    let wide = chacha_cipher([1; 20], [0; 8])?
+    wide.counter = 4294967296
+    let expected = chacha_cipher([1; 20], [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    let lhs = Vec.filled(79, 0u8)
+    let rhs = lhs.clone()
+    cipher_xor(mut wide, mut lhs)?
+    cipher_xor(mut expected, mut rhs)?
+    assert lhs == rhs
+}
+
+test "encryption selection requires a matching key and advertised plugin" {
+    let keys: Vec<u8> = []
+    put_item(mut keys, 0, "Symmetric")
+    put_item(mut keys, 1, "Arc4 ChaCha64")
+    keys.push_bytes([3, 17])
+    keys.push_str("ChaCha64")
+    keys.push(0)
+    keys.push_bytes([0; 8])
+    assert choose_cipher([1; 20], keys)?.0 == "ChaCha64"
+    let cases: Vec<Vec<u8>> = [[], [0], [0, 5, 1], [0, 1, 'X', 1, 4, 'A', 'r', 'c', '4']]
+    for bad in cases {
+        let error = try { let _ = choose_cipher([1; 20], bad)?; false } catch { Error.Protocol(_) | Error.Unsupported(_) => true, _ => ? }
+        assert error
+    }
+}
+
+test "modern authentication rejects a plugin switch and never sends the password" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = sim_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let w = wire_new(transport_open(move client)?, 0, NO_DEADLINE)
+        defer wire_close(move w)
+        let cfg = test_config()
+        cfg.auth = .Srp256
+        let got = try { authenticate(mut w, cfg, fixed_srp()?, [], "Srp", [])?; false } catch { Error.Unsupported(_) => true, _ => ? }
+        assert got
+        assert srv_read(server)?.len() == 0
+    }
+}
+
+test "protocol 13 packed NULL rows cross bitmap byte boundaries" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = sim_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let w = wire_new(transport_open(move client)?, 0, NO_DEADLINE)
+        defer wire_close(move w)
+        w.protocol = 13
+        let cols: Vec<Column> = Vec.filled(10, Column { sql_type: .Integer, nullable: true })
+        cols[3].sql_type = .Boolean
+        let reply: Vec<u8> = [0x55, 0x01, 0, 0] // columns 0, 2, 4, 6, 8 are NULL
+        put_i32(mut reply, 11)
+        reply.push_bytes([1, 0, 0, 0])
+        put_i32(mut reply, 55)
+        put_i32(mut reply, 77)
+        put_i32(mut reply, 99)
+        put_i32(mut reply, 71)
+        srv_send(server, reply)
+        let row = take_row(mut w, cols)?
+        assert row.values == [.Null, .Int(11), .Null, .Bool(true), .Null, .Int(55), .Null, .Int(77), .Null, .Int(99)]
+        assert row.boolean(3)? == .Some(true)
+        assert take_i32(mut w)? == 71
+    }
+}
+
+test "invalid BOOLEAN consumes the packed row before reporting a codec error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = sim_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let w = wire_new(transport_open(move client)?, 0, NO_DEADLINE)
+        defer wire_close(move w)
+        w.protocol = 18
+        srv_send(server, [0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 71])
+        let got = try {
+            let _ = take_row(mut w, [Column { sql_type: .Boolean }, Column { sql_type: .Integer }])?
+            false
+        } catch { Error.Codec(_) => true, _ => ? }
+        assert got
+        assert !w.broken
+        assert take_i32(mut w)? == 71
+    }
+}
+
+test "Firebird 4 metadata retains native types while requesting lossless text" {
+    let s = Section { total: .Some(6), done: 6, columns: Vec.filled(6, Column {}), types: [32752, 32760, 32762, 32756, 32754, 32764] }
+    let cols = finish_section(move s)?
+    assert cols[0].sql_type == .Int128
+    assert cols[1].sql_type == .DecFloat16
+    assert cols[2].sql_type == .DecFloat34
+    assert cols[3].sql_type == .TimeTz
+    assert cols[4].sql_type == .TimestampTz
+    assert cols[5].sql_type == .Boolean
+    let blr = build_row_blr(cols)
+    assert blr == [5, 2, 4, 0, 12, 0, 37, 128, 0, 7, 0, 37, 128, 0, 7, 0, 37, 128, 0, 7, 0, 37, 128, 0, 7, 0, 37, 128, 0, 7, 0, 23, 7, 0, 255, 76]
+}
